@@ -501,6 +501,11 @@ struct ReProg {
     nclass: i32,
     ngroup: i32,
     cflags: i32,
+    anchored: i32,
+    has_start_bmp: i32,
+    single_start_byte: i32,
+    pad_meta: i32,
+    start_bmp: [u8; 32],
     insts: [ReInst; 512],
     classes: [u8; 2048], // 64 * 32-byte bitmaps
 }
@@ -1021,6 +1026,116 @@ unsafe fn re_parse_alt(ctx: *mut ReCompileCtx) -> bool {
     true
 }
 
+@no_alloc
+unsafe fn re_analyze_start(pr: *const ReProg, pc: i32, visited: *mut u8, icase: bool, out_bmp: *mut u8, ok: *mut bool) {
+    if !ok.read() || pc < 0 || pc >= pr.ninst {
+        return
+    }
+    if visited.byte_add(usize(pc)).read() != u8(0) {
+        return
+    }
+    visited.byte_add(usize(pc)).write(u8(1))
+    ins := addr_of(&pr.insts[pc])
+    if ins.op == OP_JMP || ins.op == OP_SAVE || ins.op == OP_BOL || ins.op == OP_EOL {
+        re_analyze_start(pr, i32(ins.out1), visited, icase, out_bmp, ok)
+        return
+    }
+    if ins.op == OP_SPLIT {
+        re_analyze_start(pr, i32(ins.out1), visited, icase, out_bmp, ok)
+        re_analyze_start(pr, i32(ins.out2), visited, icase, out_bmp, ok)
+        return
+    }
+    if ins.op == OP_LIT {
+        set_bitmap_bit(out_bmp, ins.arg)
+        if icase {
+            lo := re_lower(ins.arg)
+            set_bitmap_bit(out_bmp, lo)
+            if lo >= b'a' && lo <= b'z' {
+                set_bitmap_bit(out_bmp, lo.wrapping_sub(32))
+            }
+        }
+        return
+    }
+    if ins.op == OP_CLASS {
+        bmp := addr_of(&pr.classes[0]).byte_add(usize(ins.arg).wrapping_mul(usize(32)))
+        mut k: usize = 0
+        while k < usize(32) {
+            out_bmp.byte_add(k).write(out_bmp.byte_add(k).read().bit_or(bmp.byte_add(k).read()))
+            k = k.wrapping_add(usize(1))
+        }
+        return
+    }
+    // OP_ANY or OP_MATCH: cannot restrict start positions via bitmap.
+    ok.write(false)
+}
+
+@no_alloc
+unsafe fn re_all_paths_bol(pr: *const ReProg, pc: i32, visited: *mut u8) -> bool {
+    if pc < 0 || pc >= pr.ninst {
+        return true
+    }
+    if visited.byte_add(usize(pc)).read() != u8(0) {
+        return true
+    }
+    visited.byte_add(usize(pc)).write(u8(1))
+    ins := addr_of(&pr.insts[pc])
+    if ins.op == OP_BOL {
+        return true
+    }
+    if ins.op == OP_JMP || ins.op == OP_SAVE || ins.op == OP_EOL {
+        return re_all_paths_bol(pr, i32(ins.out1), visited)
+    }
+    if ins.op == OP_SPLIT {
+        return re_all_paths_bol(pr, i32(ins.out1), visited) && re_all_paths_bol(pr, i32(ins.out2), visited)
+    }
+    false
+}
+
+@no_alloc
+unsafe fn re_finalize_meta(pr: *mut ReProg) {
+    icase := pr.cflags.bit_and(REG_ICASE) != 0
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+    mut z: i32 = 0
+    while z < 32 {
+        pr.start_bmp[z] = u8(0)
+        z = z.wrapping_add(1)
+    }
+    mut vis: [u8; 512] = [0; 512]
+    pr.anchored = if re_all_paths_bol(pr.cast_const(), 0, addr_of_mut(vis[0])) {
+        if nl { 2 } else { 1 }
+    } else {
+        0
+    }
+    mut vz: i32 = 0
+    while vz < 512 {
+        vis[vz] = u8(0)
+        vz = vz.wrapping_add(1)
+    }
+    mut ok := true
+    re_analyze_start(pr.cast_const(), 0, addr_of_mut(vis[0]), icase, addr_of_mut(pr.start_bmp[0]), addr_of_mut(ok))
+    pr.has_start_bmp = if ok { 1 } else { 0 }
+    pr.single_start_byte = -1
+    if ok && !icase {
+        mut count: i32 = 0
+        mut only: i32 = -1
+        mut b: i32 = 0
+        while b < 256 {
+            if get_bitmap_bit(addr_of(&pr.start_bmp[0]), u8(b)) {
+                only = b
+                count = count.wrapping_add(1)
+                if count > 1 {
+                    break
+                }
+            }
+            b = b.wrapping_add(1)
+        }
+        if count == 1 {
+            pr.single_start_byte = only
+        }
+    }
+    pr.pad_meta = 0
+}
+
 pub unsafe fn dlibc_regcomp(preg: *mut DlibcRegexT, pattern: *const u8, cflags: i32) -> i32 {
     if preg.is_null() || pattern.is_null() {
         return REG_BADPAT
@@ -1038,6 +1153,10 @@ pub unsafe fn dlibc_regcomp(preg: *mut DlibcRegexT, pattern: *const u8, cflags: 
     pr.nclass = 0
     pr.ngroup = 1 // group 0 = full match
     pr.cflags = cflags
+    pr.anchored = 0
+    pr.has_start_bmp = 0
+    pr.single_start_byte = -1
+    pr.pad_meta = 0
 
     mut ctx := ReCompileCtx {
         p: pattern,
@@ -1062,9 +1181,34 @@ pub unsafe fn dlibc_regcomp(preg: *mut DlibcRegexT, pattern: *const u8, cflags: 
         return code
     }
     pr.ngroup = ctx.ngroup
+    re_finalize_meta(pr)
     preg.re_nsub = usize(ctx.ngroup.wrapping_sub(1))
     preg.internal = mem
     0
+}
+
+const SMALL_MAX_INSTS: i32 = 64
+
+@repr(C)
+struct ReSmallNoSubList {
+    n: i32,
+    pad: i32,
+    seen: [i32; 64],
+    pcs: [i16; 64],
+}
+
+@repr(C)
+struct ReSmallCapThread {
+    pc: i32,
+    saves: [i32; 20],
+}
+
+@repr(C)
+struct ReSmallCapList {
+    n: i32,
+    pad: i32,
+    seen: [i32; 64],
+    threads: [ReSmallCapThread; 64],
 }
 
 @repr(C)
@@ -1083,7 +1227,176 @@ struct ReThreadList {
 }
 
 @no_alloc
-unsafe fn re_add_thread(pr: *const ReProg, list: *mut ReThreadList, gen: i32, pc: i32, saves: *const isize, s: *const u8, pos: usize, slen: usize, eflags: i32) {
+unsafe fn re_advance_start(pr: *const ReProg, s: *const u8, start_pos: usize, slen: usize, eflags: i32) -> isize {
+    mut sp := start_pos
+    if pr.anchored == 1 {
+        if sp > usize(0) || eflags.bit_and(REG_NOTBOL) != 0 {
+            return isize(-1)
+        }
+        if pr.has_start_bmp != 0 {
+            if sp >= slen { return isize(-1) }
+            if !get_bitmap_bit(addr_of(&pr.start_bmp[0]), s.byte_add(sp).read()) {
+                return isize(-1)
+            }
+        }
+        return isize(0)
+    }
+    if pr.anchored == 2 {
+        while sp <= slen {
+            at_bol := (sp == usize(0) && eflags.bit_and(REG_NOTBOL) == 0) ||
+                (sp > usize(0) && s.byte_add(sp.wrapping_sub(usize(1))).read() == b'\n')
+            if at_bol {
+                if pr.has_start_bmp == 0 {
+                    return sp.cast_signed()
+                }
+                if sp < slen && get_bitmap_bit(addr_of(&pr.start_bmp[0]), s.byte_add(sp).read()) {
+                    return sp.cast_signed()
+                }
+            }
+            if sp >= slen {
+                return isize(-1)
+            }
+            while sp < slen && s.byte_add(sp).read() != b'\n' {
+                sp = sp.wrapping_add(usize(1))
+            }
+            if sp < slen {
+                sp = sp.wrapping_add(usize(1))
+            } else {
+                return isize(-1)
+            }
+        }
+        return isize(-1)
+    }
+    if pr.has_start_bmp != 0 {
+        if pr.single_start_byte >= 0 {
+            target := u8(pr.single_start_byte)
+            while sp < slen && s.byte_add(sp).read() != target {
+                sp = sp.wrapping_add(usize(1))
+            }
+            return if sp < slen { sp.cast_signed() } else { isize(-1) }
+        }
+        sbmp := addr_of(&pr.start_bmp[0])
+        while sp < slen && !get_bitmap_bit(sbmp, s.byte_add(sp).read()) {
+            sp = sp.wrapping_add(usize(1))
+        }
+        return if sp < slen { sp.cast_signed() } else { isize(-1) }
+    }
+    if sp <= slen { sp.cast_signed() } else { isize(-1) }
+}
+
+@no_alloc
+unsafe fn re_add_nosub(pr: *const ReProg, list: *mut ReSmallNoSubList, gen: i32, pc: i32, s: *const u8, pos: usize, slen: usize, eflags: i32) {
+    if pc < 0 || pc >= pr.ninst {
+        return
+    }
+    if list.seen[pc] == gen {
+        return
+    }
+    list.seen[pc] = gen
+    ins := addr_of(&pr.insts[pc])
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+    if ins.op == OP_JMP || ins.op == OP_SAVE {
+        re_add_nosub(pr, list, gen, i32(ins.out1), s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_SPLIT {
+        re_add_nosub(pr, list, gen, i32(ins.out1), s, pos, slen, eflags)
+        re_add_nosub(pr, list, gen, i32(ins.out2), s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_BOL {
+        at_bol := (pos == usize(0) && eflags.bit_and(REG_NOTBOL) == 0) || (nl && pos > usize(0) && s.byte_add(pos.wrapping_sub(usize(1))).read() == b'\n')
+        if at_bol {
+            re_add_nosub(pr, list, gen, i32(ins.out1), s, pos, slen, eflags)
+        }
+        return
+    }
+    if ins.op == OP_EOL {
+        at_eol := (pos == slen && eflags.bit_and(REG_NOTEOL) == 0) || (nl && pos < slen && s.byte_add(pos).read() == b'\n')
+        if at_eol {
+            re_add_nosub(pr, list, gen, i32(ins.out1), s, pos, slen, eflags)
+        }
+        return
+    }
+    if list.n >= SMALL_MAX_INSTS {
+        return
+    }
+    ti := list.n
+    list.n = ti.wrapping_add(1)
+    list.pcs[ti] = i16(pc)
+}
+
+@no_alloc
+unsafe fn re_exec_small_nosub(pr: *const ReProg, s: *const u8, slen: usize, eflags: i32) -> i32 {
+    icase := pr.cflags.bit_and(REG_ICASE) != 0
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+    mut list_a := ffi.zeroed<ReSmallNoSubList>()
+    mut list_b := ffi.zeroed<ReSmallNoSubList>()
+    mut cur := addr_of_mut(list_a)
+    mut nxt := addr_of_mut(list_b)
+    mut gen: i32 = 0
+
+    mut start_pos: usize = usize(0)
+    while true {
+        cand := re_advance_start(pr, s, start_pos, slen, eflags)
+        if cand < isize(0) {
+            return REG_NOMATCH
+        }
+        start_pos = cand.cast_unsigned()
+        cur.n = 0
+        gen = gen.wrapping_add(1)
+        if gen >= 0x70000000 {
+            mut z: i32 = 0
+            while z < SMALL_MAX_INSTS {
+                cur.seen[z] = 0
+                nxt.seen[z] = 0
+                z = z.wrapping_add(1)
+            }
+            gen = 1
+        }
+        re_add_nosub(pr, cur, gen, 0, s, start_pos, slen, eflags)
+        mut pos := start_pos
+        while pos <= slen && cur.n > 0 {
+            nxt.n = 0
+            gen = gen.wrapping_add(1)
+            ch := if pos < slen { s.byte_add(pos).read() } else { u8(0) }
+            mut ti: i32 = 0
+            while ti < cur.n {
+                ins := addr_of(&pr.insts[i32(cur.pcs[ti])])
+                if ins.op == OP_MATCH {
+                    return 0
+                }
+                if pos < slen {
+                    mut hit := false
+                    if ins.op == OP_LIT {
+                        hit = byte_eq(ins.arg, ch, icase)
+                    } else if ins.op == OP_ANY {
+                        hit = !(nl && ch == b'\n')
+                    } else if ins.op == OP_CLASS {
+                        bmp := addr_of(&pr.classes[0]).byte_add(usize(ins.arg).wrapping_mul(usize(32)))
+                        hit = get_bitmap_bit(bmp, ch)
+                    }
+                    if hit {
+                        re_add_nosub(pr, nxt, gen, i32(ins.out1), s, pos.wrapping_add(usize(1)), slen, eflags)
+                    }
+                }
+                ti = ti.wrapping_add(1)
+            }
+            tmp := cur
+            cur = nxt
+            nxt = tmp
+            pos = pos.wrapping_add(usize(1))
+        }
+        if pr.anchored == 1 {
+            return REG_NOMATCH
+        }
+        start_pos = start_pos.wrapping_add(usize(1))
+    }
+    REG_NOMATCH
+}
+
+@no_alloc
+unsafe fn re_add_small_cap(pr: *const ReProg, list: *mut ReSmallCapList, gen: i32, pc: i32, saves: *const i32, nslots: i32, s: *const u8, pos: usize, slen: usize, eflags: i32) {
     if pc < 0 || pc >= pr.ninst {
         return
     }
@@ -1094,86 +1407,89 @@ unsafe fn re_add_thread(pr: *const ReProg, list: *mut ReThreadList, gen: i32, pc
     ins := addr_of(&pr.insts[pc])
     nl := pr.cflags.bit_and(REG_NEWLINE) != 0
     if ins.op == OP_JMP {
-        re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+        re_add_small_cap(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
         return
     }
     if ins.op == OP_SPLIT {
-        re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
-        re_add_thread(pr, list, gen, i32(ins.out2), saves, s, pos, slen, eflags)
+        re_add_small_cap(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
+        re_add_small_cap(pr, list, gen, i32(ins.out2), saves, nslots, s, pos, slen, eflags)
         return
     }
     if ins.op == OP_SAVE {
-        mut tmp: [isize; 20] = [-1; 20]
+        mut tmp: [i32; 20] = [-1; 20]
         mut k: i32 = 0
-        while k < MAX_SLOTS {
+        while k < nslots {
             tmp[k] = saves.add(usize(k)).read()
             k = k.wrapping_add(1)
         }
         slot := i32(ins.arg)
-        if slot >= 0 && slot < MAX_SLOTS {
-            tmp[slot] = pos.cast_signed()
+        if slot >= 0 && slot < nslots {
+            tmp[slot] = i32(pos)
         }
-        re_add_thread(pr, list, gen, i32(ins.out1), addr_of(&tmp[0]), s, pos, slen, eflags)
+        re_add_small_cap(pr, list, gen, i32(ins.out1), addr_of(&tmp[0]), nslots, s, pos, slen, eflags)
         return
     }
     if ins.op == OP_BOL {
         at_bol := (pos == usize(0) && eflags.bit_and(REG_NOTBOL) == 0) || (nl && pos > usize(0) && s.byte_add(pos.wrapping_sub(usize(1))).read() == b'\n')
         if at_bol {
-            re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+            re_add_small_cap(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
         }
         return
     }
     if ins.op == OP_EOL {
         at_eol := (pos == slen && eflags.bit_and(REG_NOTEOL) == 0) || (nl && pos < slen && s.byte_add(pos).read() == b'\n')
         if at_eol {
-            re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+            re_add_small_cap(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
         }
         return
     }
-    if list.n >= MAX_INSTS {
+    if list.n >= SMALL_MAX_INSTS {
         return
     }
     ti := list.n
     list.n = ti.wrapping_add(1)
     th := addr_of_mut(list.threads[ti])
     th.pc = pc
-    th.pad = 0
     mut k: i32 = 0
-    while k < MAX_SLOTS {
+    while k < nslots {
         th.saves[k] = saves.add(usize(k)).read()
         k = k.wrapping_add(1)
     }
 }
 
-pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usize, pmatch: *mut DlibcRegmatchT, eflags: i32) -> i32 {
-    if preg.is_null() || preg.internal.is_null() || s.is_null() {
-        return REG_NOMATCH
-    }
-    pr := preg.internal.cast<ReProg>()
-    slen := local_strlen(s)
+@no_alloc
+unsafe fn re_exec_small_cap(pr: *const ReProg, s: *const u8, slen: usize, nmatch: usize, pmatch: *mut DlibcRegmatchT, eflags: i32) -> i32 {
     icase := pr.cflags.bit_and(REG_ICASE) != 0
     nl := pr.cflags.bit_and(REG_NEWLINE) != 0
-
-    // Allocate two thread lists via os_mmap (zero stack blowup, zero Dunder heap alloc).
-    ws_sz := size_of(ReThreadList).wrapping_mul(usize(2))
-    ws := os.os_mmap(ffi.null_mut<u8>(), ws_sz, ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
-    if ws.addr() == ty.MAP_FAILED_ADDR {
-        return REG_ESPACE
-    }
-    mut cur := ws.cast<ReThreadList>()
-    mut nxt := ws.byte_add(size_of(ReThreadList)).cast<ReThreadList>()
-
-    mut best_saves: [isize; 20] = [-1; 20]
+    nslots := pr.ngroup.wrapping_mul(2)
+    mut list_a := ffi.zeroed<ReSmallCapList>()
+    mut list_b := ffi.zeroed<ReSmallCapList>()
+    mut cur := addr_of_mut(list_a)
+    mut nxt := addr_of_mut(list_b)
+    mut best_saves: [i32; 20] = [-1; 20]
     mut matched := false
     mut gen: i32 = 0
 
     mut start_pos: usize = usize(0)
-    while start_pos <= slen && !matched {
+    while !matched {
+        cand := re_advance_start(pr, s, start_pos, slen, eflags)
+        if cand < isize(0) {
+            break
+        }
+        start_pos = cand.cast_unsigned()
         cur.n = 0
         gen = gen.wrapping_add(1)
-        mut init_saves: [isize; 20] = [-1; 20]
-        re_add_thread(pr.cast_const(), cur, gen, 0, addr_of(&init_saves[0]), s, start_pos, slen, eflags)
-
+        if gen >= 0x70000000 {
+            mut z: i32 = 0
+            while z < SMALL_MAX_INSTS {
+                cur.seen[z] = 0
+                nxt.seen[z] = 0
+                z = z.wrapping_add(1)
+            }
+            gen = 1
+        }
+        mut init_saves: [i32; 20] = [-1; 20]
+        re_add_small_cap(pr, cur, gen, 0, addr_of(&init_saves[0]), nslots, s, start_pos, slen, eflags)
         mut pos := start_pos
         while pos <= slen && cur.n > 0 {
             nxt.n = 0
@@ -1186,11 +1502,10 @@ pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usiz
                 if ins.op == OP_MATCH {
                     matched = true
                     mut k: i32 = 0
-                    while k < MAX_SLOTS {
+                    while k < nslots {
                         best_saves[k] = th.saves[k]
                         k = k.wrapping_add(1)
                     }
-                    // Leftmost-first: stop scanning lower-priority threads at this position.
                     break
                 }
                 if pos < slen {
@@ -1204,7 +1519,7 @@ pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usiz
                         hit = get_bitmap_bit(bmp, ch)
                     }
                     if hit {
-                        re_add_thread(pr.cast_const(), nxt, gen, i32(ins.out1), addr_of(&th.saves[0]), s, pos.wrapping_add(usize(1)), slen, eflags)
+                        re_add_small_cap(pr, nxt, gen, i32(ins.out1), addr_of(&th.saves[0]), nslots, s, pos.wrapping_add(usize(1)), slen, eflags)
                     }
                 }
                 ti = ti.wrapping_add(1)
@@ -1214,6 +1529,181 @@ pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usiz
             nxt = tmp
             pos = pos.wrapping_add(usize(1))
         }
+        if pr.anchored == 1 {
+            break
+        }
+        start_pos = start_pos.wrapping_add(usize(1))
+    }
+    if !matched {
+        return REG_NOMATCH
+    }
+    mut i: usize = 0
+    while i < nmatch {
+        if i < usize(pr.ngroup) {
+            pmatch.add(i).rm_so = isize(best_saves[i32(i.wrapping_mul(usize(2)))])
+            pmatch.add(i).rm_eo = isize(best_saves[i32(i.wrapping_mul(usize(2)).wrapping_add(usize(1)))])
+        } else {
+            pmatch.add(i).rm_so = isize(-1)
+            pmatch.add(i).rm_eo = isize(-1)
+        }
+        i = i.wrapping_add(1)
+    }
+    0
+}
+
+@no_alloc
+unsafe fn re_add_thread(pr: *const ReProg, list: *mut ReThreadList, gen: i32, pc: i32, saves: *const isize, nslots: i32, s: *const u8, pos: usize, slen: usize, eflags: i32) {
+    if pc < 0 || pc >= pr.ninst {
+        return
+    }
+    if list.seen[pc] == gen {
+        return
+    }
+    list.seen[pc] = gen
+    ins := addr_of(&pr.insts[pc])
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+    if ins.op == OP_JMP {
+        re_add_thread(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_SPLIT {
+        re_add_thread(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
+        re_add_thread(pr, list, gen, i32(ins.out2), saves, nslots, s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_SAVE {
+        mut tmp: [isize; 20] = [-1; 20]
+        mut k: i32 = 0
+        while k < nslots {
+            tmp[k] = saves.add(usize(k)).read()
+            k = k.wrapping_add(1)
+        }
+        slot := i32(ins.arg)
+        if slot >= 0 && slot < nslots {
+            tmp[slot] = pos.cast_signed()
+        }
+        re_add_thread(pr, list, gen, i32(ins.out1), addr_of(&tmp[0]), nslots, s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_BOL {
+        at_bol := (pos == usize(0) && eflags.bit_and(REG_NOTBOL) == 0) || (nl && pos > usize(0) && s.byte_add(pos.wrapping_sub(usize(1))).read() == b'\n')
+        if at_bol {
+            re_add_thread(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
+        }
+        return
+    }
+    if ins.op == OP_EOL {
+        at_eol := (pos == slen && eflags.bit_and(REG_NOTEOL) == 0) || (nl && pos < slen && s.byte_add(pos).read() == b'\n')
+        if at_eol {
+            re_add_thread(pr, list, gen, i32(ins.out1), saves, nslots, s, pos, slen, eflags)
+        }
+        return
+    }
+    if list.n >= MAX_INSTS {
+        return
+    }
+    ti := list.n
+    list.n = ti.wrapping_add(1)
+    th := addr_of_mut(list.threads[ti])
+    th.pc = pc
+    th.pad = 0
+    mut k: i32 = 0
+    while k < nslots {
+        th.saves[k] = saves.add(usize(k)).read()
+        k = k.wrapping_add(1)
+    }
+}
+
+pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usize, pmatch: *mut DlibcRegmatchT, eflags: i32) -> i32 {
+    if preg.is_null() || preg.internal.is_null() || s.is_null() {
+        return REG_NOMATCH
+    }
+    pr := preg.internal.cast<ReProg>()
+    if pr.anchored == 1 && eflags.bit_and(REG_NOTBOL) != 0 {
+        return REG_NOMATCH
+    }
+    slen := local_strlen(s)
+    want_caps := pr.cflags.bit_and(REG_NOSUB) == 0 && !pmatch.is_null() && nmatch > usize(0)
+    if pr.ninst <= SMALL_MAX_INSTS {
+        if !want_caps {
+            return re_exec_small_nosub(pr.cast_const(), s, slen, eflags)
+        }
+        if slen <= usize(0x7fffffff) {
+            return re_exec_small_cap(pr.cast_const(), s, slen, nmatch, pmatch, eflags)
+        }
+    }
+
+    icase := pr.cflags.bit_and(REG_ICASE) != 0
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+    nslots := pr.ngroup.wrapping_mul(2)
+
+    // Large regex / >2 GiB string fallback: allocate two thread lists via os_mmap.
+    ws_sz := size_of(ReThreadList).wrapping_mul(usize(2))
+    ws := os.os_mmap(ffi.null_mut<u8>(), ws_sz, ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
+    if ws.addr() == ty.MAP_FAILED_ADDR {
+        return REG_ESPACE
+    }
+    mut cur := ws.cast<ReThreadList>()
+    mut nxt := ws.byte_add(size_of(ReThreadList)).cast<ReThreadList>()
+
+    mut best_saves: [isize; 20] = [-1; 20]
+    mut matched := false
+    mut gen: i32 = 0
+
+    mut start_pos: usize = usize(0)
+    while !matched {
+        cand := re_advance_start(pr.cast_const(), s, start_pos, slen, eflags)
+        if cand < isize(0) {
+            break
+        }
+        start_pos = cand.cast_unsigned()
+        cur.n = 0
+        gen = gen.wrapping_add(1)
+        mut init_saves: [isize; 20] = [-1; 20]
+        re_add_thread(pr.cast_const(), cur, gen, 0, addr_of(&init_saves[0]), nslots, s, start_pos, slen, eflags)
+
+        mut pos := start_pos
+        while pos <= slen && cur.n > 0 {
+            nxt.n = 0
+            gen = gen.wrapping_add(1)
+            ch := if pos < slen { s.byte_add(pos).read() } else { u8(0) }
+            mut ti: i32 = 0
+            while ti < cur.n {
+                th := addr_of(&cur.threads[ti])
+                ins := addr_of(&pr.insts[th.pc])
+                if ins.op == OP_MATCH {
+                    matched = true
+                    mut k: i32 = 0
+                    while k < nslots {
+                        best_saves[k] = th.saves[k]
+                        k = k.wrapping_add(1)
+                    }
+                    break
+                }
+                if pos < slen {
+                    mut hit := false
+                    if ins.op == OP_LIT {
+                        hit = byte_eq(ins.arg, ch, icase)
+                    } else if ins.op == OP_ANY {
+                        hit = !(nl && ch == b'\n')
+                    } else if ins.op == OP_CLASS {
+                        bmp := addr_of(&pr.classes[0]).byte_add(usize(ins.arg).wrapping_mul(usize(32)))
+                        hit = get_bitmap_bit(bmp, ch)
+                    }
+                    if hit {
+                        re_add_thread(pr.cast_const(), nxt, gen, i32(ins.out1), addr_of(&th.saves[0]), nslots, s, pos.wrapping_add(usize(1)), slen, eflags)
+                    }
+                }
+                ti = ti.wrapping_add(1)
+            }
+            tmp := cur
+            cur = nxt
+            nxt = tmp
+            pos = pos.wrapping_add(usize(1))
+        }
+        if pr.anchored == 1 {
+            break
+        }
         start_pos = start_pos.wrapping_add(usize(1))
     }
 
@@ -1221,7 +1711,7 @@ pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usiz
     if !matched {
         return REG_NOMATCH
     }
-    if pr.cflags.bit_and(REG_NOSUB) == 0 && !pmatch.is_null() {
+    if want_caps {
         mut i: usize = 0
         while i < nmatch {
             if i < usize(pr.ngroup) {

@@ -7,6 +7,8 @@ import .ctype as ctype
 
 const WORD_SIZE: usize = 8
 const WORD_MASK: usize = 7
+const PAGE_MASK: usize = 4095
+const PAGE_SAFE_32: usize = 4064
 const SWAR_LO: u64 = 0x0101010101010101
 const SWAR_HI: u64 = 0x8080808080808080
 
@@ -48,30 +50,80 @@ fn byte_to_word(b: u8) -> u64 {
 @no_alloc
 pub unsafe fn dlibc_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == usize(0) || dst.addr() == src.addr() { return dst }
-    mut i: usize = 0
-    if n >= usize(16) && dst.addr().bit_and(WORD_MASK) == src.addr().bit_and(WORD_MASK) {
-        align_off := dst.addr().bit_and(WORD_MASK)
-        if align_off != usize(0) {
-            head := WORD_SIZE.wrapping_sub(align_off)
-            while i < head {
-                dst.add(i).write(src.add(i).read())
-                i = i.wrapping_add(usize(1))
-            }
+    // Tiny copies: overlapping head/tail unaligned loads/stores.
+    if n <= usize(16) {
+        if n >= usize(8) {
+            tail := n.wrapping_sub(usize(8))
+            v0 := src.cast<u64>().read_unaligned()
+            v1 := src.add(tail).cast<u64>().read_unaligned()
+            dst.cast<u64>().write_unaligned(v0)
+            dst.add(tail).cast<u64>().write_unaligned(v1)
+        } else if n >= usize(4) {
+            tail := n.wrapping_sub(usize(4))
+            v0 := src.cast<u32>().read_unaligned()
+            v1 := src.add(tail).cast<u32>().read_unaligned()
+            dst.cast<u32>().write_unaligned(v0)
+            dst.add(tail).cast<u32>().write_unaligned(v1)
+        } else if n >= usize(2) {
+            tail := n.wrapping_sub(usize(2))
+            v0 := src.cast<u16>().read_unaligned()
+            v1 := src.add(tail).cast<u16>().read_unaligned()
+            dst.cast<u16>().write_unaligned(v0)
+            dst.add(tail).cast<u16>().write_unaligned(v1)
+        } else {
+            dst.write(src.read())
         }
-        mut rem := n.wrapping_sub(i)
-        mut wd := dst.add(i).cast<u64>()
-        mut ws := src.add(i).cast<u64>()
-        while rem >= WORD_SIZE {
-            wd.write(ws.read())
-            wd = wd.add(usize(1))
-            ws = ws.add(usize(1))
-            rem = rem.wrapping_sub(WORD_SIZE)
-            i = i.wrapping_add(WORD_SIZE)
-        }
+        return dst
     }
-    while i < n {
-        dst.add(i).write(src.add(i).read())
-        i = i.wrapping_add(usize(1))
+    if n <= usize(32) {
+        tail16 := n.wrapping_sub(usize(16))
+        v0 := src.cast<u64>().read_unaligned()
+        v1 := src.add(usize(8)).cast<u64>().read_unaligned()
+        v2 := src.add(tail16).cast<u64>().read_unaligned()
+        v3 := src.add(tail16.wrapping_add(usize(8))).cast<u64>().read_unaligned()
+        dst.cast<u64>().write_unaligned(v0)
+        dst.add(usize(8)).cast<u64>().write_unaligned(v1)
+        dst.add(tail16).cast<u64>().write_unaligned(v2)
+        dst.add(tail16.wrapping_add(usize(8))).cast<u64>().write_unaligned(v3)
+        return dst
+    }
+    // Save trailing 8B before any writes so forward-overlapping memmove calls
+    // (dst < src) never corrupt the overlapping tail store.
+    tail_off := n.wrapping_sub(WORD_SIZE)
+    tail_val := src.add(tail_off).cast<u64>().read_unaligned()
+    da := dst.addr()
+    sa := src.addr()
+    mut i: usize = 0
+    if da >= sa || sa.wrapping_sub(da) >= WORD_SIZE {
+        // Safe to align destination to 8 bytes with an overlapping head store.
+        dst.cast<u64>().write_unaligned(src.cast<u64>().read_unaligned())
+        i = WORD_SIZE.wrapping_sub(da.bit_and(WORD_MASK))
+    }
+    mut rem := n.wrapping_sub(i)
+    mut wd := dst.add(i)
+    mut ws := src.add(i)
+    // Unrolled 4x u64 (32 bytes/iter): read all 4 words before storing.
+    while rem >= usize(32) {
+        v0 := ws.cast<u64>().read_unaligned()
+        v1 := ws.add(usize(8)).cast<u64>().read_unaligned()
+        v2 := ws.add(usize(16)).cast<u64>().read_unaligned()
+        v3 := ws.add(usize(24)).cast<u64>().read_unaligned()
+        wd.cast<u64>().write_unaligned(v0)
+        wd.add(usize(8)).cast<u64>().write_unaligned(v1)
+        wd.add(usize(16)).cast<u64>().write_unaligned(v2)
+        wd.add(usize(24)).cast<u64>().write_unaligned(v3)
+        wd = wd.add(usize(32))
+        ws = ws.add(usize(32))
+        rem = rem.wrapping_sub(usize(32))
+    }
+    while rem >= WORD_SIZE {
+        wd.cast<u64>().write_unaligned(ws.cast<u64>().read_unaligned())
+        wd = wd.add(WORD_SIZE)
+        ws = ws.add(WORD_SIZE)
+        rem = rem.wrapping_sub(WORD_SIZE)
+    }
+    if rem > usize(0) {
+        dst.add(tail_off).cast<u64>().write_unaligned(tail_val)
     }
     dst
 }
@@ -84,26 +136,53 @@ pub unsafe fn dlibc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if da < sa || da.wrapping_sub(sa) >= n {
         return dlibc_memcpy(dst, src, n)
     }
-    // Overlapping backward copy (dst > src and dst - src < n).
-    mut rem := n
-    if rem >= usize(16) && da.bit_and(WORD_MASK) == sa.bit_and(WORD_MASK) {
-        end_off := da.wrapping_add(rem).bit_and(WORD_MASK)
-        if end_off != usize(0) {
-            mut t := end_off
-            while t > usize(0) {
-                rem = rem.wrapping_sub(usize(1))
-                dst.add(rem).write(src.add(rem).read())
-                t = t.wrapping_sub(usize(1))
-            }
+    // Overlapping copy with dst > src: load into locals before writing.
+    if n <= usize(16) {
+        if n >= usize(8) {
+            tail := n.wrapping_sub(usize(8))
+            v0 := src.cast<u64>().read_unaligned()
+            v1 := src.add(tail).cast<u64>().read_unaligned()
+            dst.cast<u64>().write_unaligned(v0)
+            dst.add(tail).cast<u64>().write_unaligned(v1)
+        } else if n >= usize(4) {
+            tail := n.wrapping_sub(usize(4))
+            v0 := src.cast<u32>().read_unaligned()
+            v1 := src.add(tail).cast<u32>().read_unaligned()
+            dst.cast<u32>().write_unaligned(v0)
+            dst.add(tail).cast<u32>().write_unaligned(v1)
+        } else if n >= usize(2) {
+            tail := n.wrapping_sub(usize(2))
+            v0 := src.cast<u16>().read_unaligned()
+            v1 := src.add(tail).cast<u16>().read_unaligned()
+            dst.cast<u16>().write_unaligned(v0)
+            dst.add(tail).cast<u16>().write_unaligned(v1)
+        } else {
+            dst.write(src.read())
         }
-        while rem >= WORD_SIZE {
-            rem = rem.wrapping_sub(WORD_SIZE)
-            dst.add(rem).cast<u64>().write(src.add(rem).cast<u64>().read())
-        }
+        return dst
     }
-    while rem > usize(0) {
-        rem = rem.wrapping_sub(usize(1))
-        dst.add(rem).write(src.add(rem).read())
+    // Backward unrolled 4x u64 copy: save original head 8B first so final
+    // overlapping head store is safe even for 1-byte forward shifts.
+    head := src.cast<u64>().read_unaligned()
+    mut rem := n
+    while rem >= usize(32) {
+        rem = rem.wrapping_sub(usize(32))
+        v3 := src.add(rem.wrapping_add(usize(24))).cast<u64>().read_unaligned()
+        v2 := src.add(rem.wrapping_add(usize(16))).cast<u64>().read_unaligned()
+        v1 := src.add(rem.wrapping_add(usize(8))).cast<u64>().read_unaligned()
+        v0 := src.add(rem).cast<u64>().read_unaligned()
+        dst.add(rem.wrapping_add(usize(24))).cast<u64>().write_unaligned(v3)
+        dst.add(rem.wrapping_add(usize(16))).cast<u64>().write_unaligned(v2)
+        dst.add(rem.wrapping_add(usize(8))).cast<u64>().write_unaligned(v1)
+        dst.add(rem).cast<u64>().write_unaligned(v0)
+    }
+    while rem >= WORD_SIZE {
+        rem = rem.wrapping_sub(WORD_SIZE)
+        v := src.add(rem).cast<u64>().read_unaligned()
+        dst.add(rem).cast<u64>().write_unaligned(v)
+    }
+    if rem > usize(0) {
+        dst.cast<u64>().write_unaligned(head)
     }
     dst
 }
@@ -112,58 +191,89 @@ pub unsafe fn dlibc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
 pub unsafe fn dlibc_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     if n == usize(0) { return dst }
     b := u8(c.bit_and(0xff))
-    mut i: usize = 0
-    if n >= usize(16) {
-        align_off := dst.addr().bit_and(WORD_MASK)
-        if align_off != usize(0) {
-            head := WORD_SIZE.wrapping_sub(align_off)
-            while i < head {
-                dst.add(i).write(b)
-                i = i.wrapping_add(usize(1))
-            }
+    word := byte_to_word(b)
+    if n <= usize(16) {
+        if n >= usize(8) {
+            dst.cast<u64>().write_unaligned(word)
+            dst.add(n.wrapping_sub(usize(8))).cast<u64>().write_unaligned(word)
+        } else if n >= usize(4) {
+            w32 := u32(word.bit_and(0xFFFFFFFF))
+            dst.cast<u32>().write_unaligned(w32)
+            dst.add(n.wrapping_sub(usize(4))).cast<u32>().write_unaligned(w32)
+        } else if n >= usize(2) {
+            w16 := u16(word.bit_and(0xFFFF))
+            dst.cast<u16>().write_unaligned(w16)
+            dst.add(n.wrapping_sub(usize(2))).cast<u16>().write_unaligned(w16)
+        } else {
+            dst.write(b)
         }
-        word := byte_to_word(b)
-        mut rem := n.wrapping_sub(i)
-        mut wd := dst.add(i).cast<u64>()
-        while rem >= WORD_SIZE {
-            wd.write(word)
-            wd = wd.add(usize(1))
-            rem = rem.wrapping_sub(WORD_SIZE)
-            i = i.wrapping_add(WORD_SIZE)
-        }
+        return dst
     }
-    while i < n {
-        dst.add(i).write(b)
-        i = i.wrapping_add(usize(1))
+    // Align destination to 8 bytes with one overlapping unaligned head store.
+    dst.cast<u64>().write_unaligned(word)
+    i := WORD_SIZE.wrapping_sub(dst.addr().bit_and(WORD_MASK))
+    mut rem := n.wrapping_sub(i)
+    mut wd := dst.add(i).cast<u64>()
+    while rem >= usize(32) {
+        wd.write(word)
+        wd.add(usize(1)).write(word)
+        wd.add(usize(2)).write(word)
+        wd.add(usize(3)).write(word)
+        wd = wd.add(usize(4))
+        rem = rem.wrapping_sub(usize(32))
+    }
+    while rem >= WORD_SIZE {
+        wd.write(word)
+        wd = wd.add(usize(1))
+        rem = rem.wrapping_sub(WORD_SIZE)
+    }
+    if rem > usize(0) {
+        dst.add(n.wrapping_sub(WORD_SIZE)).cast<u64>().write_unaligned(word)
     }
     dst
+}
+
+@no_alloc
+@inline(never)
+unsafe fn memcmp_diff8(s1: *const u8, s2: *const u8) -> i32 {
+    mut j: usize = 0
+    while j < WORD_SIZE {
+        a := s1.add(j).read()
+        b := s2.add(j).read()
+        if a != b { return i32(a).wrapping_sub(i32(b)) }
+        j = j.wrapping_add(usize(1))
+    }
+    0
 }
 
 @no_alloc
 pub unsafe fn dlibc_memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     if n == usize(0) || s1.addr() == s2.addr() { return 0 }
     mut i: usize = 0
-    if n >= usize(16) && s1.addr().bit_and(WORD_MASK) == s2.addr().bit_and(WORD_MASK) {
-        align_off := s1.addr().bit_and(WORD_MASK)
-        if align_off != usize(0) {
-            head := WORD_SIZE.wrapping_sub(align_off)
-            while i < head {
-                a := s1.add(i).read()
-                b := s2.add(i).read()
-                if a != b { return i32(a).wrapping_sub(i32(b)) }
-                i = i.wrapping_add(usize(1))
-            }
+    while n.wrapping_sub(i) >= usize(32) {
+        p1 := s1.add(i)
+        p2 := s2.add(i)
+        if p1.cast<u64>().read_unaligned() != p2.cast<u64>().read_unaligned() {
+            return memcmp_diff8(p1, p2)
         }
-        mut rem := n.wrapping_sub(i)
-        mut w1 := s1.add(i).cast<u64>()
-        mut w2 := s2.add(i).cast<u64>()
-        while rem >= WORD_SIZE {
-            if w1.read() != w2.read() { break }
-            w1 = w1.add(usize(1))
-            w2 = w2.add(usize(1))
-            rem = rem.wrapping_sub(WORD_SIZE)
-            i = i.wrapping_add(WORD_SIZE)
+        if p1.add(usize(8)).cast<u64>().read_unaligned() != p2.add(usize(8)).cast<u64>().read_unaligned() {
+            return memcmp_diff8(p1.add(usize(8)), p2.add(usize(8)))
         }
+        if p1.add(usize(16)).cast<u64>().read_unaligned() != p2.add(usize(16)).cast<u64>().read_unaligned() {
+            return memcmp_diff8(p1.add(usize(16)), p2.add(usize(16)))
+        }
+        if p1.add(usize(24)).cast<u64>().read_unaligned() != p2.add(usize(24)).cast<u64>().read_unaligned() {
+            return memcmp_diff8(p1.add(usize(24)), p2.add(usize(24)))
+        }
+        i = i.wrapping_add(usize(32))
+    }
+    while n.wrapping_sub(i) >= WORD_SIZE {
+        p1 := s1.add(i)
+        p2 := s2.add(i)
+        if p1.cast<u64>().read_unaligned() != p2.cast<u64>().read_unaligned() {
+            return memcmp_diff8(p1, p2)
+        }
+        i = i.wrapping_add(WORD_SIZE)
     }
     while i < n {
         a := s1.add(i).read()
@@ -172,6 +282,25 @@ pub unsafe fn dlibc_memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
         i = i.wrapping_add(usize(1))
     }
     0
+}
+
+@no_alloc
+@inline(always)
+unsafe fn find_byte_in_word(s: *const u8, target: u8) -> *mut u8 {
+    mut j: usize = 0
+    while j < WORD_SIZE {
+        if s.add(j).read() == target {
+            return s.add(j).cast_mut()
+        }
+        j = j.wrapping_add(usize(1))
+    }
+    null_mut_u8()
+}
+
+@no_alloc
+@inline(always)
+fn swar_zero_bits(w: u64) -> u64 {
+    w.wrapping_sub(SWAR_LO).bit_and(w.bit_not()).bit_and(SWAR_HI)
 }
 
 @no_alloc
@@ -184,16 +313,25 @@ pub unsafe fn dlibc_memchr(s: *const u8, c: i32, n: usize) -> *mut u8 {
         i = i.wrapping_add(usize(1))
     }
     mask := byte_to_word(target)
+    // Unrolled 4x u64 (32 bytes/iter) SWAR scan.
+    while n.wrapping_sub(i) >= usize(32) {
+        wp := s.add(i).cast<u64>()
+        h0 := swar_zero_bits(wp.read().bit_xor(mask))
+        h1 := swar_zero_bits(wp.add(usize(1)).read().bit_xor(mask))
+        h2 := swar_zero_bits(wp.add(usize(2)).read().bit_xor(mask))
+        h3 := swar_zero_bits(wp.add(usize(3)).read().bit_xor(mask))
+        if h0.bit_or(h1).bit_or(h2).bit_or(h3) != 0 {
+            if h0 != 0 { return find_byte_in_word(s.add(i), target) }
+            if h1 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(8))), target) }
+            if h2 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(16))), target) }
+            return find_byte_in_word(s.add(i.wrapping_add(usize(24))), target)
+        }
+        i = i.wrapping_add(usize(32))
+    }
     while n.wrapping_sub(i) >= WORD_SIZE {
         w := s.add(i).cast<u64>().read()
         if swar_has_zero(w.bit_xor(mask)) {
-            mut j: usize = 0
-            while j < WORD_SIZE {
-                if s.add(i.wrapping_add(j)).read() == target {
-                    return s.add(i.wrapping_add(j)).cast_mut()
-                }
-                j = j.wrapping_add(usize(1))
-            }
+            return find_byte_in_word(s.add(i), target)
         }
         i = i.wrapping_add(WORD_SIZE)
     }
@@ -400,8 +538,128 @@ unsafe fn twoway_search(haystack: *const u8, hlen: usize, needle: *const u8, nle
 }
 
 @no_alloc
+unsafe fn fast_anchor_search(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize, ci: bool) -> *mut u8 {
+    // Fast first + last + middle byte scan with SWAR first-byte skipping (case-sensitive)
+    // and a linear comparison budget that falls back to Two-Way on hostile inputs.
+    last_idx := nlen.wrapping_sub(usize(1))
+    mid_idx := nlen.shr(1)
+    first := fold_byte(needle.read(), ci)
+    last := fold_byte(needle.add(last_idx).read(), ci)
+    mid := fold_byte(needle.add(mid_idx).read(), ci)
+    max_pos := hlen.wrapping_sub(nlen)
+    budget := hlen.wrapping_mul(usize(2)).wrapping_add(usize(64))
+    mut work: usize = 0
+    mut pos: usize = 0
+
+    if !ci {
+        while pos <= max_pos {
+            rem := max_pos.wrapping_sub(pos).wrapping_add(usize(1))
+            hit := dlibc_memchr(haystack.add(pos), i32(first), rem)
+            if hit.is_null() { return null_mut_u8() }
+            pos = hit.addr().wrapping_sub(haystack.addr())
+            if haystack.add(pos.wrapping_add(last_idx)).read() == last && haystack.add(pos.wrapping_add(mid_idx)).read() == mid {
+                if nlen <= usize(3) || bytes_eq_at(haystack.add(pos.wrapping_add(usize(1))), needle.add(usize(1)), nlen.wrapping_sub(usize(2)), false) {
+                    return haystack.add(pos).cast_mut()
+                }
+                work = work.wrapping_add(nlen)
+                if work > budget {
+                    return twoway_search(haystack.add(pos.wrapping_add(usize(1))), hlen.wrapping_sub(pos.wrapping_add(usize(1))), needle, nlen, false)
+                }
+            }
+            pos = pos.wrapping_add(usize(1))
+        }
+        return null_mut_u8()
+    }
+
+    while pos <= max_pos {
+        if fold_byte(haystack.add(pos.wrapping_add(last_idx)).read(), true) == last && fold_byte(haystack.add(pos).read(), true) == first && fold_byte(haystack.add(pos.wrapping_add(mid_idx)).read(), true) == mid {
+            if nlen <= usize(3) || bytes_eq_at(haystack.add(pos.wrapping_add(usize(1))), needle.add(usize(1)), nlen.wrapping_sub(usize(2)), true) {
+                return haystack.add(pos).cast_mut()
+            }
+            work = work.wrapping_add(nlen)
+            if work > budget {
+                return twoway_search(haystack.add(pos.wrapping_add(usize(1))), hlen.wrapping_sub(pos.wrapping_add(usize(1))), needle, nlen, true)
+            }
+        }
+        pos = pos.wrapping_add(usize(1))
+    }
+    null_mut_u8()
+}
+
+@no_alloc
+unsafe fn bmh_or_twoway_search(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize, ci: bool) -> *mut u8 {
+    if nlen == usize(0) { return haystack.cast_mut() }
+    if nlen > hlen { return null_mut_u8() }
+    if nlen == usize(1) {
+        target := fold_byte(needle.read(), ci)
+        if !ci { return dlibc_memchr(haystack, i32(target), hlen) }
+        mut idx: usize = 0
+        while idx < hlen {
+            if fold_byte(haystack.add(idx).read(), true) == target {
+                return haystack.add(idx).cast_mut()
+            }
+            idx = idx.wrapping_add(usize(1))
+        }
+        return null_mut_u8()
+    }
+    if nlen < usize(4) || hlen < usize(64) {
+        return fast_anchor_search(haystack, hlen, needle, nlen, ci)
+    }
+
+    // Boyer-Moore-Horspool with compact 256-byte shift table (capped at 255)
+    // and linear work budget falling back to Two-Way on periodic/hostile inputs.
+    last_idx := nlen.wrapping_sub(usize(1))
+    mid_idx := nlen.shr(1)
+    default_shift: u8 = if nlen < usize(255) { u8(nlen) } else { 255 }
+    mut shift: [u8; 256] = [0; 256]
+    _ := dlibc_memset(addr_of(&mut shift[0]), i32(default_shift), usize(256))
+    mut k: usize = 0
+    while k < last_idx {
+        dist := last_idx.wrapping_sub(k)
+        sv: u8 = if dist < usize(255) { u8(dist) } else { 255 }
+        b := needle.add(k).read()
+        if !ci {
+            shift[i32(b)] = sv
+        } else {
+            lo := ctype.dlibc_tolower(i32(b))
+            hi := ctype.dlibc_toupper(i32(b))
+            shift[lo] = sv
+            if hi != lo { shift[hi] = sv }
+        }
+        k = k.wrapping_add(usize(1))
+    }
+
+    first := fold_byte(needle.read(), ci)
+    last := fold_byte(needle.add(last_idx).read(), ci)
+    mid := fold_byte(needle.add(mid_idx).read(), ci)
+    max_pos := hlen.wrapping_sub(nlen)
+    budget := hlen.wrapping_mul(usize(2)).wrapping_add(usize(64))
+    mut work: usize = 0
+    mut pos: usize = 0
+
+    while pos <= max_pos {
+        hc := haystack.add(pos.wrapping_add(last_idx)).read()
+        if fold_byte(hc, ci) == last {
+            if fold_byte(haystack.add(pos).read(), ci) == first && fold_byte(haystack.add(pos.wrapping_add(mid_idx)).read(), ci) == mid {
+                if bytes_eq_at(haystack.add(pos.wrapping_add(usize(1))), needle.add(usize(1)), nlen.wrapping_sub(usize(2)), ci) {
+                    return haystack.add(pos).cast_mut()
+                }
+                work = work.wrapping_add(nlen)
+                if work > budget {
+                    next := pos.wrapping_add(usize(1))
+                    return twoway_search(haystack.add(next), hlen.wrapping_sub(next), needle, nlen, ci)
+                }
+            }
+        }
+        step := usize(shift[i32(hc)])
+        pos = pos.wrapping_add(step)
+    }
+    null_mut_u8()
+}
+
+@no_alloc
 pub unsafe fn dlibc_memmem(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *mut u8 {
-    twoway_search(haystack, hlen, needle, nlen, false)
+    bmh_or_twoway_search(haystack, hlen, needle, nlen, false)
 }
 
 // =============================================================================
@@ -416,17 +674,27 @@ pub unsafe fn dlibc_strlen(s: *const u8) -> usize {
         i = i.wrapping_add(usize(1))
     }
     while true {
-        w := s.add(i).cast<u64>().read()
-        if swar_has_zero(w) {
-            mut j: usize = 0
-            while j < WORD_SIZE {
-                if s.add(i.wrapping_add(j)).read() == 0 {
-                    return i.wrapping_add(j)
-                }
-                j = j.wrapping_add(usize(1))
+        // Only read 4 aligned words together when all 4 lie on the same 4KB page.
+        if s.add(i).addr().bit_and(PAGE_MASK) <= PAGE_SAFE_32 {
+            wp := s.add(i).cast<u64>()
+            h0 := swar_zero_bits(wp.read())
+            h1 := swar_zero_bits(wp.add(usize(1)).read())
+            h2 := swar_zero_bits(wp.add(usize(2)).read())
+            h3 := swar_zero_bits(wp.add(usize(3)).read())
+            if h0.bit_or(h1).bit_or(h2).bit_or(h3) != 0 {
+                if h0 != 0 { return find_byte_in_word(s.add(i), 0).addr().wrapping_sub(s.addr()) }
+                if h1 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(8))), 0).addr().wrapping_sub(s.addr()) }
+                if h2 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(16))), 0).addr().wrapping_sub(s.addr()) }
+                return find_byte_in_word(s.add(i.wrapping_add(usize(24))), 0).addr().wrapping_sub(s.addr())
             }
+            i = i.wrapping_add(usize(32))
+        } else {
+            w := s.add(i).cast<u64>().read()
+            if swar_has_zero(w) {
+                return find_byte_in_word(s.add(i), 0).addr().wrapping_sub(s.addr())
+            }
+            i = i.wrapping_add(WORD_SIZE)
         }
-        i = i.wrapping_add(WORD_SIZE)
     }
     i
 }
@@ -642,7 +910,7 @@ pub unsafe fn dlibc_strstr(haystack: *const u8, needle: *const u8) -> *mut u8 {
     if nlen == usize(0) { return haystack.cast_mut() }
     if nlen == usize(1) { return dlibc_strchr(haystack, i32(needle.read())) }
     hlen := dlibc_strlen(haystack)
-    twoway_search(haystack, hlen, needle, nlen, false)
+    bmh_or_twoway_search(haystack, hlen, needle, nlen, false)
 }
 
 @no_alloc
@@ -650,7 +918,7 @@ pub unsafe fn dlibc_strcasestr(haystack: *const u8, needle: *const u8) -> *mut u
     nlen := dlibc_strlen(needle)
     if nlen == usize(0) { return haystack.cast_mut() }
     hlen := dlibc_strlen(haystack)
-    twoway_search(haystack, hlen, needle, nlen, true)
+    bmh_or_twoway_search(haystack, hlen, needle, nlen, true)
 }
 
 @no_alloc
