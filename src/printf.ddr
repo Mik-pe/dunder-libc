@@ -1,0 +1,1427 @@
+capability unsafe
+
+// Complete C11 printf engine driven by DlibcWriteFn and DlibcVaNextFn callbacks.
+// Zero calls to host printf/snprintf, zero Dunder heap allocation.
+// Floating-point formatting uses exact stack-allocated base-10^9 multi-precision
+// arithmetic with IEEE-754 round-to-nearest-even rounding.
+
+import std.ffi as ffi
+import .types as ty
+import .errno as err
+import .stdio as stdio
+import .alloc as alloc
+
+// Flag bits
+const FL_LEFT: u32 = 1 // '-'
+const FL_PLUS: u32 = 2 // '+'
+const FL_SPACE: u32 = 4 // ' '
+const FL_ALT: u32 = 8 // '#'
+const FL_ZERO: u32 = 16 // '0'
+
+// Length modifiers
+const LEN_NONE: i32 = 0
+const LEN_HH: i32 = 1
+const LEN_H: i32 = 2
+const LEN_L: i32 = 3
+const LEN_LL: i32 = 4
+const LEN_J: i32 = 5
+const LEN_Z: i32 = 6
+const LEN_T: i32 = 7
+const LEN_BIG_L: i32 = 8
+
+// Base-10^9 big-integer limits for exact binary64 decimal conversion.
+// Worst case (subnormal 2^-1074) has at most 87 non-zero base-10^9 limbs;
+// 160 limbs leaves generous headroom for intermediate carry/remainder steps.
+const BIG_BASE: u64 = 1000000000
+const BIG_CAP: i32 = 160
+const I32_MAX_I64: i64 = 2147483647
+
+const POW10: [u32; 10] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+]
+
+@cfg(os = "macos")
+@no_alloc
+fn null_ptr_bytes() -> *const u8 {
+    unsafe { c"0x0".as_ptr().cast<u8>() }
+}
+
+@cfg(os = "macos")
+@no_alloc
+fn null_ptr_len() -> usize {
+    usize(3)
+}
+
+@cfg(not(os = "macos"))
+@no_alloc
+fn null_ptr_bytes() -> *const u8 {
+    unsafe { c"(nil)".as_ptr().cast<u8>() }
+}
+
+@cfg(not(os = "macos"))
+@no_alloc
+fn null_ptr_len() -> usize {
+    usize(5)
+}
+
+// =============================================================================
+// Output context wrappers
+// =============================================================================
+
+struct OutState {
+    emit: ty.DlibcWriteFn,
+    ctx: *mut u8,
+    total: i64,
+    err_flag: i32,
+}
+
+@repr(C)
+struct SnprintfCtx {
+    buf: *mut u8,
+    size: usize,
+    pos: usize,
+}
+
+@repr(C)
+struct FdCtx {
+    fd: i32,
+    err: i32,
+}
+
+@repr(C)
+struct FileCtx {
+    stream: *mut ty.DlibcFile,
+    err: i32,
+}
+
+@repr(C)
+struct AsprintfCtx {
+    buf: *mut u8,
+    cap: usize,
+    len: usize,
+    oom: i32,
+}
+
+unsafe fn out_write(st: &mut OutState, data: *const u8, len: usize) {
+    if st.err_flag != 0 || len == usize(0) {
+        return
+    }
+    if len > usize(I32_MAX_I64) || st.total > I32_MAX_I64 - i64(len.cast_signed()) {
+        st.err_flag = 1
+        err.dlibc_set_errno(ty.EOVERFLOW)
+        return
+    }
+    rc := st.emit(st.ctx, data, len)
+    if rc < 0 {
+        st.err_flag = 1
+        return
+    }
+    st.total = st.total + i64(len.cast_signed())
+}
+
+unsafe fn out_byte(st: &mut OutState, b: u8) {
+    out_write(st, addr_of(&b), usize(1))
+}
+
+unsafe fn out_repeat(st: &mut OutState, b: u8, mut count: i32) {
+    if st.err_flag != 0 || count <= 0 {
+        return
+    }
+    mut pad: [u8; 64] = [b; 64]
+    while count > 0 && st.err_flag == 0 {
+        chunk := if count > 64 { 64 } else { count }
+        out_write(st, addr_of(&pad[0]), usize(chunk))
+        count = count.wrapping_sub(chunk)
+    }
+}
+
+extern "C" fn snprintf_emit(raw_ctx: *mut u8, data: *const u8, len: usize) -> i32 {
+    unsafe {
+        ctx := raw_ctx.cast<SnprintfCtx>()
+        if ctx.buf.is_null() || ctx.size == usize(0) {
+            return 0
+        }
+        max_write := ctx.size.wrapping_sub(usize(1))
+        if ctx.pos < max_write {
+            avail := max_write.wrapping_sub(ctx.pos)
+            n := if len < avail { len } else { avail }
+            mut i: usize = 0
+            while i < n {
+                ctx.buf.add(ctx.pos.wrapping_add(i)).write(data.add(i).read())
+                i = i.wrapping_add(usize(1))
+            }
+            ctx.pos = ctx.pos.wrapping_add(n)
+        }
+        0
+    }
+}
+
+extern "C" fn file_emit(raw_ctx: *mut u8, data: *const u8, len: usize) -> i32 {
+    unsafe {
+        ctx := raw_ctx.cast<FileCtx>()
+        if stdio.dlibc_fwrite_unlocked_bytes(ctx.stream, data, len) != len {
+            ctx.err = 1
+            return -1
+        }
+        0
+    }
+}
+
+extern "C" fn fd_emit(raw_ctx: *mut u8, data: *const u8, len: usize) -> i32 {
+    unsafe {
+        ctx := raw_ctx.cast<FdCtx>()
+        if stdio.dlibc_write_all_fd(ctx.fd, data, len) != 0 {
+            ctx.err = 1
+            return -1
+        }
+        0
+    }
+}
+
+extern "C" fn asprintf_emit(raw_ctx: *mut u8, data: *const u8, len: usize) -> i32 {
+    unsafe {
+        ctx := raw_ctx.cast<AsprintfCtx>()
+        if ctx.oom != 0 {
+            return -1
+        }
+        need := ctx.len.wrapping_add(len).wrapping_add(usize(1))
+        if need <= ctx.len {
+            ctx.oom = 1
+            err.dlibc_set_errno(ty.ENOMEM)
+            return -1
+        }
+        if need > ctx.cap {
+            mut new_cap := if ctx.cap < usize(128) { usize(128) } else { ctx.cap }
+            while new_cap < need {
+                next := new_cap.wrapping_mul(usize(2))
+                if next <= new_cap {
+                    new_cap = need
+                    break
+                }
+                new_cap = next
+            }
+            np := alloc.dlibc_realloc(ctx.buf, new_cap)
+            if np.is_null() {
+                ctx.oom = 1
+                err.dlibc_set_errno(ty.ENOMEM)
+                return -1
+            }
+            ctx.buf = np
+            ctx.cap = new_cap
+        }
+        mut i: usize = 0
+        while i < len {
+            ctx.buf.add(ctx.len.wrapping_add(i)).write(data.add(i).read())
+            i = i.wrapping_add(usize(1))
+        }
+        ctx.len = ctx.len.wrapping_add(len)
+        ctx.buf.add(ctx.len).write(0)
+        0
+    }
+}
+
+// =============================================================================
+// Varargs fetch helpers
+// =============================================================================
+
+unsafe fn va_next_bits(next_arg: ty.DlibcVaNextFn, va_ctx: *mut u8, kind: u32) -> u64 {
+    mut val := ty.DlibcVaVal { bits: u64(0), kind: u32(0), pad: u32(0) }
+    next_arg(va_ctx, kind, addr_of(&mut val))
+    val.bits
+}
+
+unsafe fn va_next_i32(next_arg: ty.DlibcVaNextFn, va_ctx: *mut u8) -> i32 {
+    lo := va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_I32).bit_and(u64(0xffffffff))
+    if lo >= u64(0x80000000) {
+        i32(lo.cast_signed() - 0x100000000)
+    } else {
+        i32(lo)
+    }
+}
+
+unsafe fn va_next_f64(next_arg: ty.DlibcVaNextFn, va_ctx: *mut u8, is_long_dbl: bool) -> f64 {
+    kind := if is_long_dbl { ty.DLIBC_VA_LONG_DBL } else { ty.DLIBC_VA_F64 }
+    f64.from_u64_bits(va_next_bits(next_arg, va_ctx, kind))
+}
+
+unsafe fn va_next_signed(next_arg: ty.DlibcVaNextFn, va_ctx: *mut u8, len_mod: i32) -> i64 {
+    if len_mod == LEN_L || len_mod == LEN_LL || len_mod == LEN_J {
+        return va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_I64).cast_signed()
+    }
+    if len_mod == LEN_Z || len_mod == LEN_T {
+        return va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_ISIZE).cast_signed()
+    }
+    lo := va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_I32)
+    if len_mod == LEN_HH {
+        b := lo.bit_and(u64(0xff))
+        return if b >= u64(0x80) { b.cast_signed() - 256 } else { b.cast_signed() }
+    }
+    if len_mod == LEN_H {
+        w := lo.bit_and(u64(0xffff))
+        return if w >= u64(0x8000) { w.cast_signed() - 65536 } else { w.cast_signed() }
+    }
+    d := lo.bit_and(u64(0xffffffff))
+    if d >= u64(0x80000000) { d.cast_signed() - 0x100000000 } else { d.cast_signed() }
+}
+
+unsafe fn va_next_unsigned(next_arg: ty.DlibcVaNextFn, va_ctx: *mut u8, len_mod: i32) -> u64 {
+    if len_mod == LEN_L || len_mod == LEN_LL || len_mod == LEN_J {
+        return va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_U64)
+    }
+    if len_mod == LEN_Z || len_mod == LEN_T {
+        return va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_USIZE)
+    }
+    lo := va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_U32)
+    if len_mod == LEN_HH {
+        return lo.bit_and(u64(0xff))
+    }
+    if len_mod == LEN_H {
+        return lo.bit_and(u64(0xffff))
+    }
+    lo.bit_and(u64(0xffffffff))
+}
+
+// =============================================================================
+// Tiny pure helpers
+// =============================================================================
+
+@no_alloc
+unsafe fn local_strnlen(s: *const u8, max_len: usize) -> usize {
+    mut n: usize = 0
+    while n < max_len && s.add(n).read() != 0 {
+        n = n.wrapping_add(usize(1))
+    }
+    n
+}
+
+@no_alloc
+fn floor_div_i32(a: i32, b: i32) -> i32 {
+    q := a / b
+    r := a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q.wrapping_sub(1) } else { q }
+}
+
+@no_alloc
+fn num_digits_u32(v: u32) -> i32 {
+    if v >= u32(100000000) { return 9 }
+    if v >= u32(10000000) { return 8 }
+    if v >= u32(1000000) { return 7 }
+    if v >= u32(100000) { return 6 }
+    if v >= u32(10000) { return 5 }
+    if v >= u32(1000) { return 4 }
+    if v >= u32(100) { return 3 }
+    if v >= u32(10) { return 2 }
+    1
+}
+
+unsafe fn emit_padded(
+    st: &mut OutState,
+    prefix: *const u8,
+    prefix_len: i32,
+    body: *const u8,
+    body_len: i32,
+    zero_pad_count: i32,
+    width: i32,
+    flags: u32,
+) {
+    mut total_len := prefix_len.wrapping_add(zero_pad_count).wrapping_add(body_len)
+    if total_len < 0 {
+        total_len = width
+    }
+    pad := if width > total_len { width.wrapping_sub(total_len) } else { 0 }
+    if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) == 0 {
+        out_repeat(st, b' ', pad)
+    }
+    if prefix_len > 0 {
+        out_write(st, prefix, usize(prefix_len))
+    }
+    if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) != 0 {
+        out_repeat(st, b'0', pad)
+    }
+    if zero_pad_count > 0 {
+        out_repeat(st, b'0', zero_pad_count)
+    }
+    if body_len > 0 {
+        out_write(st, body, usize(body_len))
+    }
+    if flags.bit_and(FL_LEFT) != 0 {
+        out_repeat(st, b' ', pad)
+    }
+}
+
+unsafe fn format_uint(
+    st: &mut OutState,
+    mut val: u64,
+    base: u64,
+    upper: bool,
+    prefix: *const u8,
+    mut prefix_len: i32,
+    width: i32,
+    prec: i32,
+    mut flags: u32,
+    is_octal_alt: bool,
+) {
+    // Precision suppresses '0' flag on integer conversions.
+    if prec >= 0 {
+        flags = flags.bit_and(FL_ZERO.bit_not())
+    }
+    mut digits: [u8; 64] = [0; 64]
+    hex_lo := c"0123456789abcdef".as_ptr().cast<u8>()
+    hex_hi := c"0123456789ABCDEF".as_ptr().cast<u8>()
+    alpha := if upper { hex_hi } else { hex_lo }
+    mut dlen: i32 = 0
+    if val == u64(0) {
+        if prec != 0 {
+            digits[0] = b'0'
+            dlen = 1
+        }
+    } else {
+        mut tmp: [u8; 64] = [0; 64]
+        mut n: i32 = 0
+        while val > u64(0) {
+            tmp[n] = alpha.add(usize(val % base)).read()
+            val = val / base
+            n = n.wrapping_add(1)
+        }
+        mut i: i32 = 0
+        while i < n {
+            digits[i] = tmp[n.wrapping_sub(1).wrapping_sub(i)]
+            i = i.wrapping_add(1)
+        }
+        dlen = n
+    }
+    mut prec_zeros := if prec > dlen { prec.wrapping_sub(dlen) } else { 0 }
+    if is_octal_alt {
+        // Alternate octal ensures at least one leading '0'.
+        if prec_zeros == 0 && (dlen == 0 || digits[0] != b'0') {
+            prec_zeros = 1
+        }
+    }
+    // Suppress sign/prefix edge cases cleanly.
+    if prefix_len < 0 {
+        prefix_len = 0
+    }
+    emit_padded(st, prefix, prefix_len, addr_of(&digits[0]), dlen, prec_zeros, width, flags)
+}
+
+unsafe fn format_utf8_rune(st: &mut OutState, cp: u32, width: i32, flags: u32) {
+    mut buf: [u8; 4] = [0; 4]
+    mut n: i32 = 0
+    if cp <= u32(0x7f) {
+        buf[0] = u8(cp)
+        n = 1
+    } else if cp <= u32(0x7ff) {
+        buf[0] = u8(u32(0xc0).bit_or(cp.shr(6)))
+        buf[1] = u8(u32(0x80).bit_or(cp.bit_and(u32(0x3f))))
+        n = 2
+    } else if cp <= u32(0xffff) {
+        buf[0] = u8(u32(0xe0).bit_or(cp.shr(12)))
+        buf[1] = u8(u32(0x80).bit_or(cp.shr(6).bit_and(u32(0x3f))))
+        buf[2] = u8(u32(0x80).bit_or(cp.bit_and(u32(0x3f))))
+        n = 3
+    } else if cp <= u32(0x10ffff) {
+        buf[0] = u8(u32(0xf0).bit_or(cp.shr(18)))
+        buf[1] = u8(u32(0x80).bit_or(cp.shr(12).bit_and(u32(0x3f))))
+        buf[2] = u8(u32(0x80).bit_or(cp.shr(6).bit_and(u32(0x3f))))
+        buf[3] = u8(u32(0x80).bit_or(cp.bit_and(u32(0x3f))))
+        n = 4
+    } else {
+        buf[0] = b'?'
+        n = 1
+    }
+    emit_padded(st, ffi.null_mut<u8>().cast_const(), 0, addr_of(&buf[0]), n, 0, width, flags.bit_and(FL_ZERO.bit_not()))
+}
+
+// =============================================================================
+// Exact base-10^9 big-integer decimal representation for IEEE-754 binary64
+// Value = sum_{i=0}^{len-1} d[i] * (10^9)^(base_exp - i), MSD at d[0].
+// =============================================================================
+
+struct BigDec {
+    d: [u32; 160],
+    len: i32,
+    base_exp: i32,
+}
+
+@no_alloc
+fn bigdec_init(mant: u64, mut e2: i32) -> BigDec {
+    mut b := BigDec { d: [0; 160], len: 1, base_exp: 0 }
+    if mant >= BIG_BASE {
+        b.d[0] = u32(mant / BIG_BASE)
+        b.d[1] = u32(mant % BIG_BASE)
+        b.len = 2
+        b.base_exp = 1
+    } else {
+        b.d[0] = u32(mant)
+        b.len = 1
+        b.base_exp = 0
+    }
+
+    if e2 > 0 {
+        while e2 > 0 {
+            s := if e2 > 29 { 29 } else { e2 }
+            e2 = e2.wrapping_sub(s)
+            mut carry: u64 = 0
+            mut i := b.len.wrapping_sub(1)
+            while i >= 0 {
+                cur := u64(b.d[i]).shl(s).wrapping_add(carry)
+                b.d[i] = u32(cur % BIG_BASE)
+                carry = cur / BIG_BASE
+                i = i.wrapping_sub(1)
+            }
+            while carry > u64(0) && b.len < BIG_CAP {
+                mut j := b.len
+                while j > 0 {
+                    b.d[j] = b.d[j.wrapping_sub(1)]
+                    j = j.wrapping_sub(1)
+                }
+                b.d[0] = u32(carry % BIG_BASE)
+                carry = carry / BIG_BASE
+                b.len = b.len.wrapping_add(1)
+                b.base_exp = b.base_exp.wrapping_add(1)
+            }
+            while b.len > 1 && b.d[b.len.wrapping_sub(1)] == u32(0) {
+                b.len = b.len.wrapping_sub(1)
+            }
+        }
+    } else if e2 < 0 {
+        mut k := 0 - e2
+        while k > 0 {
+            s := if k > 29 { 29 } else { k }
+            k = k.wrapping_sub(s)
+            mask := u64(1).shl(s).wrapping_sub(u64(1))
+            mut rem: u64 = 0
+            mut i: i32 = 0
+            while i < b.len {
+                cur := rem.wrapping_mul(BIG_BASE).wrapping_add(u64(b.d[i]))
+                b.d[i] = u32(cur.shr(s))
+                rem = cur.bit_and(mask)
+                i = i.wrapping_add(1)
+            }
+            while rem > u64(0) && b.len < BIG_CAP {
+                cur := rem.wrapping_mul(BIG_BASE)
+                b.d[b.len] = u32(cur.shr(s))
+                rem = cur.bit_and(mask)
+                b.len = b.len.wrapping_add(1)
+            }
+            // Trim leading zero limbs.
+            mut lead: i32 = 0
+            while lead < b.len.wrapping_sub(1) && b.d[lead] == u32(0) {
+                lead = lead.wrapping_add(1)
+            }
+            if lead > 0 {
+                mut j: i32 = 0
+                new_len := b.len.wrapping_sub(lead)
+                while j < new_len {
+                    b.d[j] = b.d[j.wrapping_add(lead)]
+                    j = j.wrapping_add(1)
+                }
+                b.len = new_len
+                b.base_exp = b.base_exp.wrapping_sub(lead)
+            }
+            // Trim trailing zero limbs.
+            while b.len > 1 && b.d[b.len.wrapping_sub(1)] == u32(0) {
+                b.len = b.len.wrapping_sub(1)
+            }
+        }
+    }
+    b
+}
+
+@no_alloc
+fn bigdec_dec_exp(b: &BigDec) -> i32 {
+    if b.len == 1 && b.d[0] == u32(0) {
+        return 0
+    }
+    b.base_exp.wrapping_mul(9).wrapping_add(num_digits_u32(b.d[0])).wrapping_sub(1)
+}
+
+@no_alloc
+fn bigdec_digit(b: &BigDec, pos: i32) -> u8 {
+    k := floor_div_i32(pos, 9)
+    r := pos.wrapping_sub(k.wrapping_mul(9))
+    idx := b.base_exp.wrapping_sub(k)
+    if idx < 0 || idx >= b.len {
+        return 0
+    }
+    u8((b.d[idx] / POW10[r]) % u32(10))
+}
+
+@no_alloc
+fn bigdec_has_nonzero_below(b: &BigDec, pos: i32) -> bool {
+    if b.len == 1 && b.d[0] == u32(0) {
+        return false
+    }
+    top_p := pos.wrapping_sub(1)
+    k := floor_div_i32(top_p, 9)
+    r := top_p.wrapping_sub(k.wrapping_mul(9))
+    idx := b.base_exp.wrapping_sub(k)
+    if idx < 0 {
+        return true
+    }
+    if idx >= b.len {
+        return false
+    }
+    if b.d[idx] % POW10[r.wrapping_add(1)] != u32(0) {
+        return true
+    }
+    idx.wrapping_add(1) < b.len
+}
+
+// Round BigDec in-place at power 10^round_pos using round-to-nearest-even.
+@no_alloc
+fn bigdec_round(b: &mut BigDec, round_pos: i32) {
+    if b.len == 1 && b.d[0] == u32(0) {
+        return
+    }
+    half := bigdec_digit(b, round_pos.wrapping_sub(1))
+    sticky := bigdec_has_nonzero_below(b, round_pos.wrapping_sub(1))
+    cur_odd := bigdec_digit(b, round_pos).bit_and(1) != 0
+    round_up := half > 5 || (half == 5 && (sticky || cur_odd))
+
+    k := floor_div_i32(round_pos, 9)
+    r := round_pos.wrapping_sub(k.wrapping_mul(9))
+    idx := b.base_exp.wrapping_sub(k)
+
+    if !round_up {
+        if idx < 0 {
+            b.d[0] = u32(0)
+            b.len = 1
+            b.base_exp = 0
+            return
+        }
+        if idx < b.len {
+            b.d[idx] = (b.d[idx] / POW10[r]).wrapping_mul(POW10[r])
+            b.len = idx.wrapping_add(1)
+            while b.len > 1 && b.d[b.len.wrapping_sub(1)] == u32(0) {
+                b.len = b.len.wrapping_sub(1)
+            }
+        }
+        return
+    }
+
+    // Round up by adding 10^round_pos and zeroing all digits below round_pos.
+    if idx < 0 {
+        b.d[0] = POW10[r]
+        b.len = 1
+        b.base_exp = k
+        return
+    }
+    if idx >= b.len {
+        mut j := b.len
+        while j <= idx && j < BIG_CAP {
+            b.d[j] = u32(0)
+            j = j.wrapping_add(1)
+        }
+        if idx < BIG_CAP {
+            b.len = idx.wrapping_add(1)
+        }
+    }
+    b.d[idx] = (b.d[idx] / POW10[r]).wrapping_mul(POW10[r])
+    b.len = idx.wrapping_add(1)
+    mut carry: u32 = POW10[r]
+    mut i := idx
+    while i >= 0 && carry > u32(0) {
+        sum := u64(b.d[i]).wrapping_add(u64(carry))
+        if sum >= BIG_BASE {
+            b.d[i] = u32(sum - BIG_BASE)
+            carry = u32(1)
+        } else {
+            b.d[i] = u32(sum)
+            carry = u32(0)
+        }
+        i = i.wrapping_sub(1)
+    }
+    if carry > u32(0) && b.len < BIG_CAP {
+        mut j := b.len
+        while j > 0 {
+            b.d[j] = b.d[j.wrapping_sub(1)]
+            j = j.wrapping_sub(1)
+        }
+        b.d[0] = carry
+        b.len = b.len.wrapping_add(1)
+        b.base_exp = b.base_exp.wrapping_add(1)
+    }
+    while b.len > 1 && b.d[b.len.wrapping_sub(1)] == u32(0) {
+        b.len = b.len.wrapping_sub(1)
+    }
+}
+
+// Compute the number of fractional digits remaining after stripping trailing zeros
+// from a decimal number with `f_prec` fractional digits (at positions -1 .. -f_prec).
+@no_alloc
+fn bigdec_trimmed_frac_len(b: &BigDec, f_prec: i32) -> i32 {
+    if f_prec <= 0 {
+        return 0
+    }
+    // Lowest non-zero limb exponent in decimal digits:
+    low_pos := b.base_exp.wrapping_sub(b.len.wrapping_sub(1)).wrapping_mul(9)
+    mut last := if low_pos > 0 - f_prec { low_pos } else { 0 - f_prec }
+    if last >= 0 {
+        return 0
+    }
+    while last < 0 && bigdec_digit(b, last) == 0 {
+        last = last.wrapping_add(1)
+    }
+    if last >= 0 { 0 } else { 0 - last }
+}
+
+// Lowest non-zero position relative to MSD for %e trailing-zero trimming.
+@no_alloc
+fn bigdec_trimmed_exp_frac_len(b: &BigDec, dec_exp: i32, e_prec: i32) -> i32 {
+    if e_prec <= 0 || (b.len == 1 && b.d[0] == u32(0)) {
+        return 0
+    }
+    min_pos := dec_exp.wrapping_sub(e_prec)
+    low_pos := b.base_exp.wrapping_sub(b.len.wrapping_sub(1)).wrapping_mul(9)
+    mut last := if low_pos > min_pos { low_pos } else { min_pos }
+    while last < dec_exp && bigdec_digit(b, last) == 0 {
+        last = last.wrapping_add(1)
+    }
+    if last >= dec_exp { 0 } else { dec_exp.wrapping_sub(last) }
+}
+
+// =============================================================================
+// Floating-point formatting helpers
+// =============================================================================
+
+unsafe fn emit_sign_prefix(
+    sign: bool,
+    flags: u32,
+    out_buf: *mut u8,
+) -> i32 {
+    if sign {
+        out_buf.write(b'-')
+        return 1
+    }
+    if flags.bit_and(FL_PLUS) != 0 {
+        out_buf.write(b'+')
+        return 1
+    }
+    if flags.bit_and(FL_SPACE) != 0 {
+        out_buf.write(b' ')
+        return 1
+    }
+    0
+}
+
+unsafe fn format_exp_suffix(buf: *mut u8, e_char: u8, mut exp_val: i32, min_digits: i32) -> i32 {
+    buf.write(e_char)
+    if exp_val < 0 {
+        buf.add(usize(1)).write(b'-')
+        exp_val = 0 - exp_val
+    } else {
+        buf.add(usize(1)).write(b'+')
+    }
+    mut tmp: [u8; 16] = [0; 16]
+    mut n: i32 = 0
+    if exp_val == 0 {
+        tmp[0] = b'0'
+        n = 1
+    } else {
+        while exp_val > 0 {
+            tmp[n] = u8(b'0').wrapping_add(u8(exp_val % 10))
+            exp_val = exp_val / 10
+            n = n.wrapping_add(1)
+        }
+    }
+    while n < min_digits {
+        tmp[n] = b'0'
+        n = n.wrapping_add(1)
+    }
+    mut i: i32 = 0
+    while i < n {
+        buf.add(usize(2 + i)).write(tmp[n.wrapping_sub(1).wrapping_sub(i)])
+        i = i.wrapping_add(1)
+    }
+    2 + n
+}
+
+unsafe fn emit_decimal_digits_range(st: &mut OutState, b: &BigDec, hi_pos: i32, lo_pos: i32) {
+    mut chunk: [u8; 64] = [0; 64]
+    mut clen: i32 = 0
+    mut p := hi_pos
+    while p >= lo_pos && st.err_flag == 0 {
+        chunk[clen] = b'0'.wrapping_add(bigdec_digit(b, p))
+        clen = clen.wrapping_add(1)
+        if clen == 64 {
+            out_write(st, addr_of(&chunk[0]), usize(64))
+            clen = 0
+        }
+        p = p.wrapping_sub(1)
+    }
+    if clen > 0 {
+        out_write(st, addr_of(&chunk[0]), usize(clen))
+    }
+}
+
+unsafe fn format_hex_float(
+    st: &mut OutState,
+    sign: bool,
+    exp_raw: i32,
+    frac: u64,
+    upper: bool,
+    width: i32,
+    prec: i32,
+    flags: u32,
+) {
+    mut prefix: [u8; 4] = [0; 4]
+    mut plen := emit_sign_prefix(sign, flags, addr_of_mut(prefix[0]))
+    prefix[plen] = b'0'
+    prefix[plen.wrapping_add(1)] = if upper { b'X' } else { b'x' }
+    plen = plen.wrapping_add(2)
+
+    alpha := if upper {
+        c"0123456789ABCDEF".as_ptr().cast<u8>()
+    } else {
+        c"0123456789abcdef".as_ptr().cast<u8>()
+    }
+    p_char := if upper { b'P' } else { b'p' }
+
+    mut body: [u8; 64] = [0; 64]
+    mut blen: i32 = 0
+    mut exp2: i32 = 0
+    mut lead: u64 = 0
+    mut mant_frac: u64 = 0
+    mut extra_zeros: i32 = 0
+
+    if exp_raw == 0 && frac == u64(0) {
+        lead = u64(0)
+        mant_frac = u64(0)
+        exp2 = 0
+    } else {
+        mut mant: u64 = 0
+        if exp_raw == 0 {
+            mant = frac
+            exp2 = -1022
+            while mant.bit_and(u64(1).shl(52)) == u64(0) {
+                mant = mant.shl(1)
+                exp2 = exp2.wrapping_sub(1)
+            }
+        } else {
+            mant = u64(1).shl(52).bit_or(frac)
+            exp2 = exp_raw.wrapping_sub(1023)
+        }
+        if prec >= 0 && prec < 13 {
+            shift := (13 - prec).wrapping_mul(4)
+            half := u64(1).shl(shift.wrapping_sub(1))
+            low_mask := u64(1).shl(shift).wrapping_sub(u64(1))
+            rem := mant.bit_and(low_mask)
+            mant = mant.shr(shift)
+            if rem > half || (rem == half && mant.bit_and(u64(1)) != u64(0)) {
+                mant = mant.wrapping_add(u64(1))
+            }
+            mant = mant.shl(shift)
+        }
+        lead = mant.shr(52)
+        mant_frac = mant.bit_and(u64(0x000f_ffff_ffff_ffff))
+    }
+
+    body[blen] = alpha.add(usize(lead)).read()
+    blen = blen.wrapping_add(1)
+
+    mut frac_digits: i32 = 0
+    if prec < 0 {
+        // Minimal number of hex digits without trailing zeros.
+        mut tmp := mant_frac
+        frac_digits = 13
+        while frac_digits > 0 && tmp.bit_and(u64(0xf)) == u64(0) {
+            tmp = tmp.shr(4)
+            frac_digits = frac_digits.wrapping_sub(1)
+        }
+    } else {
+        frac_digits = if prec <= 13 { prec } else { 13 }
+        extra_zeros = if prec > 13 { prec.wrapping_sub(13) } else { 0 }
+    }
+
+    has_dot := frac_digits > 0 || extra_zeros > 0 || flags.bit_and(FL_ALT) != 0
+    if has_dot {
+        body[blen] = b'.'
+        blen = blen.wrapping_add(1)
+    }
+    mut i: i32 = 0
+    while i < frac_digits {
+        shift := (12 - i).wrapping_mul(4)
+        nib := mant_frac.shr(shift).bit_and(u64(0xf))
+        body[blen] = alpha.add(usize(nib)).read()
+        blen = blen.wrapping_add(1)
+        i = i.wrapping_add(1)
+    }
+
+    mut esuf: [u8; 16] = [0; 16]
+    elen := format_exp_suffix(addr_of_mut(esuf[0]), p_char, exp2, 1)
+
+    total := plen.wrapping_add(blen).wrapping_add(extra_zeros).wrapping_add(elen)
+    pad := if width > total { width.wrapping_sub(total) } else { 0 }
+    if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) == 0 {
+        out_repeat(st, b' ', pad)
+    }
+    out_write(st, addr_of(&prefix[0]), usize(plen))
+    if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) != 0 {
+        out_repeat(st, b'0', pad)
+    }
+    out_write(st, addr_of(&body[0]), usize(blen))
+    out_repeat(st, b'0', extra_zeros)
+    out_write(st, addr_of(&esuf[0]), usize(elen))
+    if flags.bit_and(FL_LEFT) != 0 {
+        out_repeat(st, b' ', pad)
+    }
+}
+
+unsafe fn format_float(
+    st: &mut OutState,
+    val: f64,
+    spec: u8,
+    width: i32,
+    mut prec: i32,
+    flags: u32,
+) {
+    bits := val.to_u64_bits()
+    sign := bits.shr(63) != u64(0)
+    exp_raw := i32(bits.shr(52).bit_and(u64(0x7ff)))
+    frac := bits.bit_and(u64(0x000f_ffff_ffff_ffff))
+    upper := spec == b'F' || spec == b'E' || spec == b'G' || spec == b'A'
+    alt := flags.bit_and(FL_ALT) != 0
+
+    // Special values: Inf and NaN (never zero-padded).
+    if exp_raw == 0x7ff {
+        mut prefix: [u8; 2] = [0; 2]
+        plen := emit_sign_prefix(sign, flags, addr_of_mut(prefix[0]))
+        txt := if frac != u64(0) {
+            if upper { c"NAN".as_ptr().cast<u8>() } else { c"nan".as_ptr().cast<u8>() }
+        } else {
+            if upper { c"INF".as_ptr().cast<u8>() } else { c"inf".as_ptr().cast<u8>() }
+        }
+        emit_padded(st, addr_of(&prefix[0]), plen, txt, 3, 0, width, flags.bit_and(FL_ZERO.bit_not()))
+        return
+    }
+
+    if spec == b'a' || spec == b'A' {
+        format_hex_float(st, sign, exp_raw, frac, upper, width, prec, flags)
+        return
+    }
+
+    if prec < 0 {
+        prec = 6
+    }
+
+    mut is_zero := exp_raw == 0 && frac == u64(0)
+    mut b := if is_zero {
+        BigDec { d: [0; 160], len: 1, base_exp: 0 }
+    } else {
+        mant := if exp_raw == 0 { frac } else { u64(1).shl(52).bit_or(frac) }
+        e2 := if exp_raw == 0 { -1074 } else { exp_raw.wrapping_sub(1075) }
+        bigdec_init(mant, e2)
+    }
+
+    mut is_exp := spec == b'e' || spec == b'E'
+    mut is_g := spec == b'g' || spec == b'G'
+    mut strip_zeros := false
+    mut dec_exp: i32 = 0
+    mut out_prec := prec
+
+    if is_g {
+        p := if prec == 0 { 1 } else { prec }
+        if !is_zero {
+            dec_exp = bigdec_dec_exp(&b)
+            bigdec_round(&mut b, dec_exp.wrapping_sub(p.wrapping_sub(1)))
+            if b.len == 1 && b.d[0] == u32(0) {
+                is_zero = true
+                dec_exp = 0
+            } else {
+                dec_exp = bigdec_dec_exp(&b)
+            }
+        }
+        if dec_exp < -4 || dec_exp >= p {
+            is_exp = true
+            out_prec = p.wrapping_sub(1)
+        } else {
+            is_exp = false
+            out_prec = p.wrapping_sub(1).wrapping_sub(dec_exp)
+        }
+        strip_zeros = !alt
+    } else if is_exp {
+        if !is_zero {
+            dec_exp = bigdec_dec_exp(&b)
+            bigdec_round(&mut b, dec_exp.wrapping_sub(prec))
+            if b.len == 1 && b.d[0] == u32(0) {
+                is_zero = true
+                dec_exp = 0
+            } else {
+                dec_exp = bigdec_dec_exp(&b)
+            }
+        }
+    } else {
+        // %f / %F
+        if !is_zero {
+            bigdec_round(&mut b, 0 - prec)
+            if b.len == 1 && b.d[0] == u32(0) {
+                is_zero = true
+                dec_exp = 0
+            } else {
+                dec_exp = bigdec_dec_exp(&b)
+            }
+        }
+    }
+
+    mut prefix: [u8; 2] = [0; 2]
+    plen := emit_sign_prefix(sign, flags, addr_of_mut(prefix[0]))
+
+    if is_exp {
+        mut frac_len := out_prec
+        if strip_zeros {
+            frac_len = bigdec_trimmed_exp_frac_len(&b, dec_exp, out_prec)
+        }
+        has_dot := frac_len > 0 || alt
+        e_char := if upper { b'E' } else { b'e' }
+        mut esuf: [u8; 16] = [0; 16]
+        elen := format_exp_suffix(addr_of_mut(esuf[0]), e_char, dec_exp, 2)
+        total := plen + 1 + (if has_dot { 1 } else { 0 }) + frac_len + elen
+        pad := if width > total { width.wrapping_sub(total) } else { 0 }
+
+        if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) == 0 {
+            out_repeat(st, b' ', pad)
+        }
+        out_write(st, addr_of(&prefix[0]), usize(plen))
+        if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) != 0 {
+            out_repeat(st, b'0', pad)
+        }
+        out_byte(st, b'0'.wrapping_add(if is_zero { 0 } else { bigdec_digit(&b, dec_exp) }))
+        if has_dot {
+            out_byte(st, b'.')
+        }
+        if frac_len > 0 {
+            if is_zero {
+                out_repeat(st, b'0', frac_len)
+            } else {
+                emit_decimal_digits_range(st, &b, dec_exp.wrapping_sub(1), dec_exp.wrapping_sub(frac_len))
+            }
+        }
+        out_write(st, addr_of(&esuf[0]), usize(elen))
+        if flags.bit_and(FL_LEFT) != 0 {
+            out_repeat(st, b' ', pad)
+        }
+        return
+    }
+
+    // Fixed-point (%f / %F / non-exp %g / %G)
+    int_len := if !is_zero && dec_exp > 0 { dec_exp.wrapping_add(1) } else { 1 }
+    mut frac_len := out_prec
+    if strip_zeros {
+        frac_len = if is_zero { 0 } else { bigdec_trimmed_frac_len(&b, out_prec) }
+    }
+    has_dot := frac_len > 0 || alt
+    total := plen + int_len + (if has_dot { 1 } else { 0 }) + frac_len
+    pad := if width > total { width.wrapping_sub(total) } else { 0 }
+
+    if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) == 0 {
+        out_repeat(st, b' ', pad)
+    }
+    out_write(st, addr_of(&prefix[0]), usize(plen))
+    if flags.bit_and(FL_LEFT) == 0 && flags.bit_and(FL_ZERO) != 0 {
+        out_repeat(st, b'0', pad)
+    }
+    if is_zero || dec_exp < 0 {
+        out_byte(st, b'0')
+    } else {
+        emit_decimal_digits_range(st, &b, dec_exp, 0)
+    }
+    if has_dot {
+        out_byte(st, b'.')
+    }
+    if frac_len > 0 {
+        if is_zero {
+            out_repeat(st, b'0', frac_len)
+        } else {
+            emit_decimal_digits_range(st, &b, -1, 0 - frac_len)
+        }
+    }
+    if flags.bit_and(FL_LEFT) != 0 {
+        out_repeat(st, b' ', pad)
+    }
+}
+
+// =============================================================================
+// Public printf engine and wrappers
+// =============================================================================
+
+@export("dlibc_format_va")
+pub extern "C" fn dlibc_format_va(
+    emit: ty.DlibcWriteFn,
+    emit_ctx: *mut u8,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        if fmt.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        mut st := OutState { emit: emit, ctx: emit_ctx, total: 0, err_flag: 0 }
+        mut p := fmt
+        while st.err_flag == 0 {
+            ch := p.read()
+            if ch == 0 {
+                break
+            }
+            if ch != b'%' {
+                // Batch contiguous literal bytes for fast emission.
+                start := p
+                mut lit_len: usize = 0
+                while true {
+                    b := p.read()
+                    if b == 0 || b == b'%' {
+                        break
+                    }
+                    p = p.add(usize(1))
+                    lit_len = lit_len.wrapping_add(usize(1))
+                }
+                out_write(&mut st, start, lit_len)
+                continue
+            }
+
+            // Advance past '%'.
+            p = p.add(usize(1))
+            if p.read() == 0 {
+                break
+            }
+            if p.read() == b'%' {
+                out_byte(&mut st, b'%')
+                p = p.add(usize(1))
+                continue
+            }
+
+            // 1. Parse flags.
+            mut flags: u32 = 0
+            while true {
+                fc := p.read()
+                if fc == b'-' {
+                    flags = flags.bit_or(FL_LEFT)
+                } else if fc == b'+' {
+                    flags = flags.bit_or(FL_PLUS)
+                } else if fc == b' ' {
+                    flags = flags.bit_or(FL_SPACE)
+                } else if fc == b'#' {
+                    flags = flags.bit_or(FL_ALT)
+                } else if fc == b'0' {
+                    flags = flags.bit_or(FL_ZERO)
+                } else {
+                    break
+                }
+                p = p.add(usize(1))
+            }
+            if flags.bit_and(FL_LEFT) != 0 {
+                flags = flags.bit_and(FL_ZERO.bit_not())
+            }
+            if flags.bit_and(FL_PLUS) != 0 {
+                flags = flags.bit_and(FL_SPACE.bit_not())
+            }
+
+            // 2. Parse width.
+            mut width: i32 = 0
+            if p.read() == b'*' {
+                p = p.add(usize(1))
+                w := va_next_i32(next_arg, va_ctx)
+                if w < 0 {
+                    flags = flags.bit_or(FL_LEFT).bit_and(FL_ZERO.bit_not())
+                    width = if w == -2147483648 { 2147483647 } else { 0 - w }
+                } else {
+                    width = w
+                }
+            } else {
+                while p.read() >= b'0' && p.read() <= b'9' {
+                    d := i32(p.read() - b'0')
+                    if width < 200000000 {
+                        width = width.wrapping_mul(10).wrapping_add(d)
+                    }
+                    p = p.add(usize(1))
+                }
+            }
+
+            // 3. Parse precision.
+            mut prec: i32 = -1
+            if p.read() == b'.' {
+                p = p.add(usize(1))
+                if p.read() == b'*' {
+                    p = p.add(usize(1))
+                    pr := va_next_i32(next_arg, va_ctx)
+                    prec = if pr < 0 { -1 } else { pr }
+                } else {
+                    prec = 0
+                    while p.read() >= b'0' && p.read() <= b'9' {
+                        d := i32(p.read() - b'0')
+                        if prec < 200000000 {
+                            prec = prec.wrapping_mul(10).wrapping_add(d)
+                        }
+                        p = p.add(usize(1))
+                    }
+                }
+            }
+
+            // 4. Parse length modifier.
+            mut len_mod: i32 = LEN_NONE
+            lc := p.read()
+            if lc == b'h' {
+                p = p.add(usize(1))
+                if p.read() == b'h' {
+                    len_mod = LEN_HH
+                    p = p.add(usize(1))
+                } else {
+                    len_mod = LEN_H
+                }
+            } else if lc == b'l' {
+                p = p.add(usize(1))
+                if p.read() == b'l' {
+                    len_mod = LEN_LL
+                    p = p.add(usize(1))
+                } else {
+                    len_mod = LEN_L
+                }
+            } else if lc == b'j' {
+                len_mod = LEN_J
+                p = p.add(usize(1))
+            } else if lc == b'z' {
+                len_mod = LEN_Z
+                p = p.add(usize(1))
+            } else if lc == b't' {
+                len_mod = LEN_T
+                p = p.add(usize(1))
+            } else if lc == b'L' {
+                len_mod = LEN_BIG_L
+                p = p.add(usize(1))
+            }
+
+            // 5. Dispatch conversion specifier.
+            spec := p.read()
+            if spec == 0 {
+                break
+            }
+            p = p.add(usize(1))
+
+            if spec == b'd' || spec == b'i' {
+                sv := va_next_signed(next_arg, va_ctx, len_mod)
+                mut sign_buf: [u8; 2] = [0; 2]
+                mut slen: i32 = 0
+                mut mag: u64 = 0
+                if sv < 0 {
+                    sign_buf[0] = b'-'
+                    slen = 1
+                    mag = u64(0).wrapping_sub(sv.cast_unsigned())
+                } else {
+                    mag = sv.cast_unsigned()
+                    if flags.bit_and(FL_PLUS) != 0 {
+                        sign_buf[0] = b'+'
+                        slen = 1
+                    } else if flags.bit_and(FL_SPACE) != 0 {
+                        sign_buf[0] = b' '
+                        slen = 1
+                    }
+                }
+                format_uint(&mut st, mag, u64(10), false, addr_of(&sign_buf[0]), slen, width, prec, flags, false)
+            } else if spec == b'u' {
+                uv := va_next_unsigned(next_arg, va_ctx, len_mod)
+                format_uint(&mut st, uv, u64(10), false, ffi.null_mut<u8>().cast_const(), 0, width, prec, flags, false)
+            } else if spec == b'o' {
+                uv := va_next_unsigned(next_arg, va_ctx, len_mod)
+                format_uint(
+                    &mut st,
+                    uv,
+                    u64(8),
+                    false,
+                    ffi.null_mut<u8>().cast_const(),
+                    0,
+                    width,
+                    prec,
+                    flags,
+                    flags.bit_and(FL_ALT) != 0,
+                )
+            } else if spec == b'x' || spec == b'X' {
+                uv := va_next_unsigned(next_arg, va_ctx, len_mod)
+                upper := spec == b'X'
+                mut pfx: [u8; 2] = [0; 2]
+                mut plen: i32 = 0
+                if flags.bit_and(FL_ALT) != 0 && uv != u64(0) {
+                    pfx[0] = b'0'
+                    pfx[1] = if upper { b'X' } else { b'x' }
+                    plen = 2
+                }
+                format_uint(&mut st, uv, u64(16), upper, addr_of(&pfx[0]), plen, width, prec, flags, false)
+            } else if spec == b'f' || spec == b'F' || spec == b'e' || spec == b'E' || spec == b'g' || spec == b'G' || spec == b'a' || spec == b'A' {
+                fv := va_next_f64(next_arg, va_ctx, len_mod == LEN_BIG_L)
+                format_float(&mut st, fv, spec, width, prec, flags)
+            } else if spec == b'c' {
+                if len_mod == LEN_L {
+                    cp := u32(va_next_i32(next_arg, va_ctx).cast_unsigned())
+                    format_utf8_rune(&mut st, cp, width, flags)
+                } else {
+                    cval := u8(va_next_i32(next_arg, va_ctx).bit_and(0xff))
+                    emit_padded(&mut st, ffi.null_mut<u8>().cast_const(), 0, addr_of(&cval), 1, 0, width, flags.bit_and(FL_ZERO.bit_not()))
+                }
+            } else if spec == b's' {
+                raw_p := va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_CHAR_PTR)
+                sp: *const u8 = if raw_p == u64(0) {
+                    c"(null)".as_ptr().cast<u8>()
+                } else {
+                    __ffi_from_addr(usize(raw_p))
+                }
+                slen := if prec >= 0 {
+                    i32(local_strnlen(sp, usize(prec)))
+                } else {
+                    mut n: usize = 0
+                    while sp.add(n).read() != 0 {
+                        n = n.wrapping_add(usize(1))
+                    }
+                    i32(n)
+                }
+                emit_padded(&mut st, ffi.null_mut<u8>().cast_const(), 0, sp, slen, 0, width, flags.bit_and(FL_ZERO.bit_not()))
+            } else if spec == b'p' {
+                pv := va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_PTR)
+                if pv == u64(0) {
+                    np := null_ptr_bytes()
+                    nlen := i32(null_ptr_len())
+                    emit_padded(&mut st, ffi.null_mut<u8>().cast_const(), 0, np, nlen, 0, width, flags.bit_and(FL_ZERO.bit_not()))
+                } else {
+                    pfx := c"0x".as_ptr().cast<u8>()
+                    format_uint(&mut st, pv, u64(16), false, pfx, 2, width, prec, flags, false)
+                }
+            } else if spec == b'n' {
+                raw_p := va_next_bits(next_arg, va_ctx, ty.DLIBC_VA_PTR)
+                if raw_p != u64(0) {
+                    np: *mut u8 = __ffi_from_addr(usize(raw_p))
+                    if len_mod == LEN_HH {
+                        np.write(u8(st.total.bit_and(0xff)))
+                    } else if len_mod == LEN_H {
+                        np.cast<u16>().write(u16(st.total.bit_and(0xffff)))
+                    } else if len_mod == LEN_L || len_mod == LEN_LL || len_mod == LEN_J {
+                        np.cast<i64>().write(st.total)
+                    } else if len_mod == LEN_Z || len_mod == LEN_T {
+                        np.cast<isize>().write(isize(st.total))
+                    } else {
+                        np.cast<u32>().write(u32(st.total.bit_and(0xffffffff)))
+                    }
+                }
+            } else {
+                mut unk: [u8; 2] = [b'%', spec]
+                out_write(&mut st, addr_of(&unk[0]), usize(2))
+            }
+        }
+        if st.err_flag != 0 {
+            return -1
+        }
+        i32(st.total)
+    }
+}
+
+@export("dlibc_vsnprintf_va")
+pub extern "C" fn dlibc_vsnprintf_va(
+    buf: *mut u8,
+    size: usize,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        mut ctx := SnprintfCtx { buf: buf, size: size, pos: usize(0) }
+        ret := dlibc_format_va(snprintf_emit, addr_of_mut(ctx).cast<u8>(), fmt, next_arg, va_ctx)
+        if !buf.is_null() && size > usize(0) {
+            term_pos := if ctx.pos < size { ctx.pos } else { size.wrapping_sub(usize(1)) }
+            buf.add(term_pos).write(0)
+        }
+        ret
+    }
+}
+
+@export("dlibc_vsprintf_va")
+pub extern "C" fn dlibc_vsprintf_va(
+    buf: *mut u8,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    max_sz := usize(0).wrapping_sub(usize(1))
+    dlibc_vsnprintf_va(buf, max_sz, fmt, next_arg, va_ctx)
+}
+
+@export("dlibc_vfprintf_va")
+pub extern "C" fn dlibc_vfprintf_va(
+    stream: *mut ty.DlibcFile,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        if stream.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        stdio.dlibc_flockfile(stream)
+        mut ctx := FileCtx { stream: stream, err: 0 }
+        ret := dlibc_format_va(file_emit, addr_of_mut(ctx).cast<u8>(), fmt, next_arg, va_ctx)
+        stdio.dlibc_funlockfile(stream)
+        if ctx.err != 0 { -1 } else { ret }
+    }
+}
+
+@export("dlibc_vprintf_va")
+pub extern "C" fn dlibc_vprintf_va(
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    dlibc_vfprintf_va(stdio.dlibc_stdout(), fmt, next_arg, va_ctx)
+}
+
+@export("dlibc_vdprintf_va")
+pub extern "C" fn dlibc_vdprintf_va(
+    fd: i32,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        mut ctx := FdCtx { fd: fd, err: 0 }
+        ret := dlibc_format_va(fd_emit, addr_of_mut(ctx).cast<u8>(), fmt, next_arg, va_ctx)
+        if ctx.err != 0 { -1 } else { ret }
+    }
+}
+
+@export("dlibc_vasprintf_va")
+pub extern "C" fn dlibc_vasprintf_va(
+    strp: *mut *mut u8,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        if strp.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        init_cap := usize(128)
+        buf := alloc.dlibc_malloc(init_cap)
+        if buf.is_null() {
+            strp.write(ffi.null_mut<u8>())
+            return -1
+        }
+        buf.write(0)
+        mut ctx := AsprintfCtx { buf: buf, cap: init_cap, len: usize(0), oom: 0 }
+        ret := dlibc_format_va(asprintf_emit, addr_of_mut(ctx).cast<u8>(), fmt, next_arg, va_ctx)
+        if ret < 0 || ctx.oom != 0 {
+            alloc.dlibc_free(ctx.buf)
+            strp.write(ffi.null_mut<u8>())
+            return -1
+        }
+        strp.write(ctx.buf)
+        ret
+    }
+}

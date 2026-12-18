@@ -1,0 +1,539 @@
+capability unsafe
+
+import std.ffi as ffi
+import sys
+import .errno as err
+import .os.mod as os
+import .types as ty
+
+// Custom segregated free-list + boundary-tag coalescing allocator over os_mmap/os_munmap.
+// Zero Dunder heap allocation; guarded by an atomic spinlock.
+
+const ALIGN: usize = 16
+const HDR_SIZE: usize = 32
+const MIN_PAYLOAD: usize = 16
+const MIN_BLOCK: usize = 48
+const LARGE_THRESHOLD: usize = 131072
+const ARENA_SIZE: usize = 2097152
+const OS_PAGE_ALIGN: usize = 16384
+const USIZE_MAX: usize = 0xffffffffffffffff
+const NUM_BINS: i32 = 16
+
+const BLOCK_MAGIC: u32 = 0x444c424b
+const LARGE_MAGIC: u32 = 0x444c4c47
+const FLAG_FREE: u32 = 1
+const FLAG_LARGE: u32 = 2
+const FLAG_SENTINEL: u32 = 4
+
+@repr(C)
+struct BlockHdr {
+    prev_size: usize,
+    size: usize,
+    magic: u32,
+    flags: u32,
+    extra: usize,
+}
+
+@repr(C)
+struct FreeLinks {
+    next: *mut BlockHdr,
+    prev: *mut BlockHdr,
+}
+
+static mut ALLOC_LOCK: u32 = 0
+static mut FREE_BINS: [*mut BlockHdr; 16] = [
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+    ffi.null_mut<BlockHdr>(),
+]
+
+unsafe fn lock_acquire() {
+    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+    mut spins: i32 = 0
+    while sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
+        spins = spins.wrapping_add(1)
+        if spins >= 64 {
+            _ := os.os_yield()
+            spins = 0
+        }
+    }
+    sys.atomic_fence()
+}
+
+unsafe fn lock_release() {
+    sys.atomic_fence()
+    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+    sys.atomic_store_u32(lock_p, u32(0))
+}
+
+@no_alloc
+fn align_up_checked(val: usize, align: usize) -> Option<usize> {
+    mask := align.wrapping_sub(usize(1))
+    if val > USIZE_MAX.wrapping_sub(mask) {
+        return .None
+    }
+    .Some(val.wrapping_add(mask).bit_and(mask.bit_not()))
+}
+
+@no_alloc
+fn is_pow2_usize(x: usize) -> bool {
+    x != usize(0) && x.bit_and(x.wrapping_sub(usize(1))) == usize(0)
+}
+
+@no_alloc
+fn checked_mul_usize(a: usize, b: usize) -> Option<usize> {
+    if a == usize(0) || b == usize(0) {
+        return .Some(usize(0))
+    }
+    if a > USIZE_MAX / b {
+        return .None
+    }
+    .Some(a.wrapping_mul(b))
+}
+
+@no_alloc
+fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+@no_alloc
+fn bin_for_payload(payload: usize) -> i32 {
+    if payload <= usize(128) {
+        if payload <= usize(16) { return 0 }
+        return i32(payload.wrapping_sub(usize(1)) / usize(16))
+    }
+    if payload <= usize(256) { return 8 }
+    if payload <= usize(512) { return 9 }
+    if payload <= usize(1024) { return 10 }
+    if payload <= usize(2048) { return 11 }
+    if payload <= usize(4096) { return 12 }
+    if payload <= usize(8192) { return 13 }
+    if payload <= usize(16384) { return 14 }
+    15
+}
+
+unsafe fn raw_mem_copy(dst: *mut u8, src: *const u8, n: usize) {
+    if n == usize(0) || dst.addr() == src.addr() {
+        return
+    }
+    sys.memory_copy(ptr(dst.addr()), ptr(src.addr()), n)
+}
+
+unsafe fn raw_mem_zero(dst: *mut u8, n: usize) {
+    if n == usize(0) {
+        return
+    }
+    sys.memory_zero(ptr(dst.addr()), n)
+}
+
+@no_alloc
+unsafe fn links_of(hdr: *mut BlockHdr) -> *mut FreeLinks {
+    hdr.byte_add(HDR_SIZE).cast<FreeLinks>()
+}
+
+@no_alloc
+unsafe fn freelist_push(hdr: *mut BlockHdr) {
+    payload := hdr.read().size.wrapping_sub(HDR_SIZE)
+    bi := bin_for_payload(payload)
+    head := FREE_BINS[bi]
+    lk := links_of(hdr)
+    lk.write(FreeLinks { next: head, prev: ffi.null_mut<BlockHdr>() })
+    if !head.is_null() {
+        mut hl := links_of(head).read()
+        hl.prev = hdr
+        links_of(head).write(hl)
+    }
+    FREE_BINS[bi] = hdr
+}
+
+@no_alloc
+unsafe fn freelist_remove(hdr: *mut BlockHdr) {
+    payload := hdr.read().size.wrapping_sub(HDR_SIZE)
+    bi := bin_for_payload(payload)
+    lk := links_of(hdr).read()
+    if !lk.prev.is_null() {
+        mut pl := links_of(lk.prev).read()
+        pl.next = lk.next
+        links_of(lk.prev).write(pl)
+    } else if FREE_BINS[bi].addr() == hdr.addr() {
+        FREE_BINS[bi] = lk.next
+    }
+    if !lk.next.is_null() {
+        mut nl := links_of(lk.next).read()
+        nl.prev = lk.prev
+        links_of(lk.next).write(nl)
+    }
+    links_of(hdr).write(FreeLinks { next: ffi.null_mut<BlockHdr>(), prev: ffi.null_mut<BlockHdr>() })
+}
+
+@no_alloc
+unsafe fn write_hdr(p: *mut BlockHdr, prev_size: usize, size: usize, magic: u32, flags: u32, extra: usize) {
+    p.write(BlockHdr { prev_size: prev_size, size: size, magic: magic, flags: flags, extra: extra })
+}
+
+unsafe fn mmap_anon(len: usize) -> *mut u8 {
+    prot := ty.PROT_READ.bit_or(ty.PROT_WRITE)
+    flags := ty.MAP_PRIVATE.bit_or(ty.MAP_ANON)
+    raw := os.os_mmap(ffi.null_mut<u8>(), len, prot, flags, -1, 0)
+    if raw.addr() == ty.MAP_FAILED_ADDR {
+        return ffi.null_mut<u8>()
+    }
+    raw
+}
+
+unsafe fn alloc_arena(min_total: usize) -> *mut BlockHdr {
+    // Need min_total + sentinel HDR_SIZE, rounded up to OS_PAGE_ALIGN and at least ARENA_SIZE.
+    if min_total > USIZE_MAX.wrapping_sub(HDR_SIZE) {
+        return ffi.null_mut<BlockHdr>()
+    }
+    mut want := min_total.wrapping_add(HDR_SIZE)
+    if want < ARENA_SIZE {
+        want = ARENA_SIZE
+    }
+    map_len := match align_up_checked(want, OS_PAGE_ALIGN) {
+        .Some(v) => v,
+        .None => return ffi.null_mut<BlockHdr>(),
+    }
+    raw := mmap_anon(map_len)
+    if raw.is_null() {
+        return ffi.null_mut<BlockHdr>()
+    }
+    usable := map_len.wrapping_sub(HDR_SIZE)
+    first := raw.cast<BlockHdr>()
+    write_hdr(first, usize(0), usable, BLOCK_MAGIC, FLAG_FREE, usize(0))
+    sentinel := raw.byte_add(usable).cast<BlockHdr>()
+    write_hdr(sentinel, usable, usize(0), BLOCK_MAGIC, FLAG_SENTINEL, usize(0))
+    freelist_push(first)
+    first
+}
+
+unsafe fn alloc_large(size: usize, alignment: usize) -> *mut u8 {
+    eff_align := if alignment < ALIGN { ALIGN } else { alignment }
+    if !is_pow2_usize(eff_align) {
+        return ffi.null_mut<u8>()
+    }
+    // Header is placed directly before the aligned payload (at payload - HDR_SIZE).
+    // Reserve max(eff_align, HDR_SIZE) prefix so payload is guaranteed aligned and >= HDR_SIZE past mmap_base.
+    prefix := if eff_align > HDR_SIZE { eff_align } else { HDR_SIZE }
+    if size > USIZE_MAX.wrapping_sub(prefix) {
+        return ffi.null_mut<u8>()
+    }
+    raw_len := size.wrapping_add(prefix)
+    map_len := match align_up_checked(raw_len, OS_PAGE_ALIGN) {
+        .Some(v) => v,
+        .None => return ffi.null_mut<u8>(),
+    }
+    base := mmap_anon(map_len)
+    if base.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    // os_mmap is page-aligned (>= 4096); compute exact aligned payload >= base + HDR_SIZE.
+    base_addr := base.addr()
+    min_payload := base_addr.wrapping_add(HDR_SIZE)
+    payload_addr := match align_up_checked(min_payload, eff_align) {
+        .Some(v) => v,
+        .None => {
+            _ := os.os_munmap(base, map_len)
+            return ffi.null_mut<u8>()
+        },
+    }
+    if payload_addr.wrapping_add(size) > base_addr.wrapping_add(map_len) {
+        _ := os.os_munmap(base, map_len)
+        return ffi.null_mut<u8>()
+    }
+    hdr_addr := payload_addr.wrapping_sub(HDR_SIZE)
+    hdr := ffi.from_addr_mut<BlockHdr>(hdr_addr)
+    extra := payload_addr.wrapping_sub(base_addr)
+    write_hdr(hdr, base_addr, map_len, LARGE_MAGIC, FLAG_LARGE, extra)
+    ffi.from_addr_mut<u8>(payload_addr)
+}
+
+@no_alloc
+unsafe fn split_and_take(hdr: *mut BlockHdr, need_total: usize) -> *mut u8 {
+    freelist_remove(hdr)
+    h := hdr.read()
+    total := h.size
+    rem := total.wrapping_sub(need_total)
+    if rem >= MIN_BLOCK {
+        write_hdr(hdr, h.prev_size, need_total, BLOCK_MAGIC, u32(0), usize(0))
+        rest := hdr.byte_add(need_total).cast<BlockHdr>()
+        write_hdr(rest, need_total, rem, BLOCK_MAGIC, FLAG_FREE, usize(0))
+        after := rest.byte_add(rem).cast<BlockHdr>()
+        mut ah := after.read()
+        ah.prev_size = rem
+        after.write(ah)
+        freelist_push(rest)
+    } else {
+        write_hdr(hdr, h.prev_size, total, BLOCK_MAGIC, u32(0), usize(0))
+    }
+    hdr.byte_add(HDR_SIZE).cast<u8>()
+}
+
+unsafe fn alloc_locked(size: usize) -> *mut u8 {
+    req := if size == usize(0) { MIN_PAYLOAD } else { size }
+    if req >= LARGE_THRESHOLD {
+        return alloc_large(req, ALIGN)
+    }
+    aligned_payload := match align_up_checked(req, ALIGN) {
+        .Some(v) => v,
+        .None => return ffi.null_mut<u8>(),
+    }
+    if aligned_payload > USIZE_MAX.wrapping_sub(HDR_SIZE) {
+        return ffi.null_mut<u8>()
+    }
+    need_total := aligned_payload.wrapping_add(HDR_SIZE)
+    start_bin := bin_for_payload(aligned_payload)
+
+    mut bi := start_bin
+    while bi < NUM_BINS {
+        mut cur := FREE_BINS[bi]
+        while !cur.is_null() {
+            ch := cur.read()
+            if ch.size >= need_total {
+                return split_and_take(cur, need_total)
+            }
+            cur = links_of(cur).read().next
+        }
+        bi = bi.wrapping_add(1)
+    }
+
+    fresh := alloc_arena(need_total)
+    if fresh.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    split_and_take(fresh, need_total)
+}
+
+unsafe fn block_usable_size(hdr: *mut BlockHdr) -> usize {
+    h := hdr.read()
+    if h.magic == LARGE_MAGIC {
+        return h.size.wrapping_sub(h.extra)
+    }
+    h.size.wrapping_sub(HDR_SIZE)
+}
+
+unsafe fn free_locked(p: *mut u8) {
+    if p.is_null() {
+        return
+    }
+    hdr := p.byte_sub(HDR_SIZE).cast<BlockHdr>()
+    h := hdr.read()
+    if h.magic == LARGE_MAGIC && h.flags.bit_and(FLAG_LARGE) != u32(0) {
+        base := ffi.from_addr_mut<u8>(h.prev_size)
+        _ := os.os_munmap(base, h.size)
+        return
+    }
+    if h.magic != BLOCK_MAGIC {
+        return
+    }
+    if h.flags.bit_and(FLAG_FREE) != u32(0) {
+        return
+    }
+
+    mut cur := hdr
+    mut cur_prev_size := h.prev_size
+    mut cur_size := h.size
+
+    // Coalesce forward with next physical block if free.
+    next_hdr := cur.byte_add(cur_size).cast<BlockHdr>()
+    nh := next_hdr.read()
+    if nh.magic == BLOCK_MAGIC && nh.flags.bit_and(FLAG_SENTINEL) == u32(0) && nh.flags.bit_and(FLAG_FREE) != u32(0) {
+        freelist_remove(next_hdr)
+        cur_size = cur_size.wrapping_add(nh.size)
+    }
+
+    // Coalesce backward with previous physical block if free.
+    if cur_prev_size != usize(0) {
+        prev_hdr := cur.byte_sub(cur_prev_size).cast<BlockHdr>()
+        ph := prev_hdr.read()
+        if ph.magic == BLOCK_MAGIC && ph.flags.bit_and(FLAG_FREE) != u32(0) {
+            freelist_remove(prev_hdr)
+            cur = prev_hdr
+            cur_prev_size = ph.prev_size
+            cur_size = cur_size.wrapping_add(ph.size)
+        }
+    }
+
+    write_hdr(cur, cur_prev_size, cur_size, BLOCK_MAGIC, FLAG_FREE, usize(0))
+    after := cur.byte_add(cur_size).cast<BlockHdr>()
+    mut ah := after.read()
+    ah.prev_size = cur_size
+    after.write(ah)
+    freelist_push(cur)
+}
+
+@export("dlibc_malloc")
+pub extern "C" fn dlibc_malloc(size: usize) -> *mut u8 {
+    unsafe {
+        lock_acquire()
+        out := alloc_locked(size)
+        lock_release()
+        if out.is_null() {
+            err.dlibc_set_errno(ty.ENOMEM)
+        }
+        out
+    }
+}
+
+@export("dlibc_calloc")
+pub extern "C" fn dlibc_calloc(nmemb: usize, size: usize) -> *mut u8 {
+    unsafe {
+        total := match checked_mul_usize(nmemb, size) {
+            .Some(v) => v,
+            .None => {
+                err.dlibc_set_errno(ty.ENOMEM)
+                return ffi.null_mut<u8>()
+            },
+        }
+        lock_acquire()
+        out := alloc_locked(total)
+        lock_release()
+        if out.is_null() {
+            err.dlibc_set_errno(ty.ENOMEM)
+            return out
+        }
+        // Always zero payload (large anonymous mmap is already zeroed, arena blocks may be reused).
+        if total > usize(0) {
+            hdr := out.byte_sub(HDR_SIZE).cast<BlockHdr>()
+            if hdr.read().magic != LARGE_MAGIC {
+                raw_mem_zero(out, total)
+            }
+        }
+        out
+    }
+}
+
+@export("dlibc_free")
+pub extern "C" fn dlibc_free(p: *mut u8) {
+    if p.is_null() {
+        return
+    }
+    unsafe {
+        lock_acquire()
+        free_locked(p)
+        lock_release()
+    }
+}
+
+@export("dlibc_realloc")
+pub extern "C" fn dlibc_realloc(p: *mut u8, size: usize) -> *mut u8 {
+    unsafe {
+        if p.is_null() {
+            return dlibc_malloc(size)
+        }
+        if size == usize(0) {
+            dlibc_free(p)
+            return ffi.null_mut<u8>()
+        }
+        hdr := p.byte_sub(HDR_SIZE).cast<BlockHdr>()
+        h := hdr.read()
+        if h.magic != BLOCK_MAGIC && h.magic != LARGE_MAGIC {
+            err.dlibc_set_errno(ty.EINVAL)
+            return ffi.null_mut<u8>()
+        }
+        old_usable := block_usable_size(hdr)
+        if h.magic == BLOCK_MAGIC && size <= old_usable && size.wrapping_mul(usize(2)) >= old_usable {
+            return p
+        }
+        if h.magic == LARGE_MAGIC && size <= old_usable && size >= LARGE_THRESHOLD && size.wrapping_mul(usize(2)) >= old_usable {
+            return p
+        }
+        lock_acquire()
+        new_p := alloc_locked(size)
+        if new_p.is_null() {
+            lock_release()
+            err.dlibc_set_errno(ty.ENOMEM)
+            return ffi.null_mut<u8>()
+        }
+        copy_len := min_usize(old_usable, size)
+        raw_mem_copy(new_p, p.cast_const(), copy_len)
+        free_locked(p)
+        lock_release()
+        new_p
+    }
+}
+
+@export("dlibc_reallocarray")
+pub extern "C" fn dlibc_reallocarray(p: *mut u8, nmemb: usize, size: usize) -> *mut u8 {
+    total := match checked_mul_usize(nmemb, size) {
+        .Some(v) => v,
+        .None => {
+            err.dlibc_set_errno(ty.ENOMEM)
+            return ffi.null_mut<u8>()
+        },
+    }
+    dlibc_realloc(p, total)
+}
+
+@export("dlibc_aligned_alloc")
+pub extern "C" fn dlibc_aligned_alloc(alignment: usize, size: usize) -> *mut u8 {
+    unsafe {
+        if !is_pow2_usize(alignment) || alignment == usize(0) {
+            err.dlibc_set_errno(ty.EINVAL)
+            return ffi.null_mut<u8>()
+        }
+        if alignment <= ALIGN {
+            return dlibc_malloc(size)
+        }
+        req := if size == usize(0) { MIN_PAYLOAD } else { size }
+        out := alloc_large(req, alignment)
+        if out.is_null() {
+            err.dlibc_set_errno(ty.ENOMEM)
+        }
+        out
+    }
+}
+
+@export("dlibc_posix_memalign")
+pub extern "C" fn dlibc_posix_memalign(memptr: *mut *mut u8, alignment: usize, size: usize) -> i32 {
+    unsafe {
+        if memptr.is_null() {
+            return ty.EINVAL
+        }
+        if alignment < usize(8) || !is_pow2_usize(alignment) {
+            return ty.EINVAL
+        }
+        req := if size == usize(0) { MIN_PAYLOAD } else { size }
+        out := if alignment <= ALIGN {
+            lock_acquire()
+            p := alloc_locked(req)
+            lock_release()
+            p
+        } else {
+            alloc_large(req, alignment)
+        }
+        if out.is_null() {
+            return ty.ENOMEM
+        }
+        memptr.write(out)
+        0
+    }
+}
+
+@export("dlibc_malloc_usable_size")
+pub extern "C" fn dlibc_malloc_usable_size(p: *mut u8) -> usize {
+    if p.is_null() {
+        return usize(0)
+    }
+    unsafe {
+        hdr := p.byte_sub(HDR_SIZE).cast<BlockHdr>()
+        h := hdr.read()
+        if h.magic != BLOCK_MAGIC && h.magic != LARGE_MAGIC {
+            return usize(0)
+        }
+        block_usable_size(hdr)
+    }
+}

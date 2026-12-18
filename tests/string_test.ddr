@@ -1,0 +1,832 @@
+capability unsafe
+
+import ..src.ctype as ct
+import ..src.string as ds
+import ..src.wchar as dw
+
+const SIZE_ERR: usize = 0xFFFFFFFFFFFFFFFF
+const SIZE_INCOMPLETE: usize = 0xFFFFFFFFFFFFFFFE
+const SIZE_SURROGATE: usize = 0xFFFFFFFFFFFFFFFD
+
+unsafe fn cstr_eq(p: *const u8, expected: *const u8) -> bool {
+    ds.dlibc_strcmp(p, expected) == 0
+}
+
+unsafe fn brute_memmem(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> usize {
+    if nlen == usize(0) { return usize(0) }
+    if nlen > hlen { return SIZE_ERR }
+    max_pos := hlen.wrapping_sub(nlen)
+    mut i: usize = 0
+    while i <= max_pos {
+        mut j: usize = 0
+        while j < nlen && haystack.add(i.wrapping_add(j)).read() == needle.add(j).read() {
+            j = j.wrapping_add(usize(1))
+        }
+        if j == nlen { return i }
+        i = i.wrapping_add(usize(1))
+    }
+    SIZE_ERR
+}
+
+// =============================================================================
+// <ctype.h>
+// =============================================================================
+
+@test fn test_ctype_classification_and_eof() {
+    // EOF (-1) and out-of-range values must all return 0 for is* and be unchanged by to*
+    assert(ct.dlibc_isalnum(-1) == 0)
+    assert(ct.dlibc_isalpha(-1) == 0)
+    assert(ct.dlibc_isblank(-1) == 0)
+    assert(ct.dlibc_iscntrl(-1) == 0)
+    assert(ct.dlibc_isdigit(-1) == 0)
+    assert(ct.dlibc_isgraph(-1) == 0)
+    assert(ct.dlibc_islower(-1) == 0)
+    assert(ct.dlibc_isprint(-1) == 0)
+    assert(ct.dlibc_ispunct(-1) == 0)
+    assert(ct.dlibc_isspace(-1) == 0)
+    assert(ct.dlibc_isupper(-1) == 0)
+    assert(ct.dlibc_isxdigit(-1) == 0)
+    assert(ct.dlibc_isascii(-1) == 0)
+    assert(ct.dlibc_tolower(-1) == -1)
+    assert(ct.dlibc_toupper(-1) == -1)
+
+    // Out-of-range ints beyond 255
+    assert(ct.dlibc_isalpha(256 + 65) == 0)
+    assert(ct.dlibc_isdigit(300) == 0)
+    assert(ct.dlibc_isascii(128) == 0)
+    assert(ct.dlibc_isascii(127) == 1)
+    assert(ct.dlibc_isascii(0) == 1)
+    assert(ct.dlibc_toascii(0x1C1) == 0x41)
+
+    // Exhaustive 0..=255 consistency check against definitions
+    mut c := 0
+    while c <= 255 {
+        is_up := if c >= 65 && c <= 90 { 1 } else { 0 }
+        is_lo := if c >= 97 && c <= 122 { 1 } else { 0 }
+        is_dg := if c >= 48 && c <= 57 { 1 } else { 0 }
+        is_xd := if is_dg == 1 || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { 1 } else { 0 }
+        is_al := if is_up == 1 || is_lo == 1 { 1 } else { 0 }
+        is_an := if is_al == 1 || is_dg == 1 { 1 } else { 0 }
+        is_bl := if c == 9 || c == 32 { 1 } else { 0 }
+        is_sp := if c == 32 || (c >= 9 && c <= 13) { 1 } else { 0 }
+        is_cn := if (c >= 0 && c <= 31) || c == 127 { 1 } else { 0 }
+        is_pr := if c >= 32 && c <= 126 { 1 } else { 0 }
+        is_gr := if c >= 33 && c <= 126 { 1 } else { 0 }
+        is_pu := if is_gr == 1 && is_an == 0 { 1 } else { 0 }
+
+        assert(ct.dlibc_isupper(c) == is_up)
+        assert(ct.dlibc_islower(c) == is_lo)
+        assert(ct.dlibc_isdigit(c) == is_dg)
+        assert(ct.dlibc_isxdigit(c) == is_xd)
+        assert(ct.dlibc_isalpha(c) == is_al)
+        assert(ct.dlibc_isalnum(c) == is_an)
+        assert(ct.dlibc_isblank(c) == is_bl)
+        assert(ct.dlibc_isspace(c) == is_sp)
+        assert(ct.dlibc_iscntrl(c) == is_cn)
+        assert(ct.dlibc_isprint(c) == is_pr)
+        assert(ct.dlibc_isgraph(c) == is_gr)
+        assert(ct.dlibc_ispunct(c) == is_pu)
+        assert(ct.dlibc_isascii(c) == (if c <= 127 { 1 } else { 0 }))
+
+        if is_up == 1 {
+            assert(ct.dlibc_tolower(c) == c + 32)
+            assert(ct.dlibc_toupper(c) == c)
+        } else if is_lo == 1 {
+            assert(ct.dlibc_toupper(c) == c - 32)
+            assert(ct.dlibc_tolower(c) == c)
+        } else {
+            assert(ct.dlibc_tolower(c) == c)
+            assert(ct.dlibc_toupper(c) == c)
+        }
+        c += 1
+    }
+}
+
+// =============================================================================
+// Memory operations
+// =============================================================================
+
+@test fn test_memcpy_memset_memcmp_alignments() {
+    unsafe {
+        mut src: [u8; 128] = [0; 128]
+        mut dst: [u8; 128] = [0; 128]
+        mut i := 0
+        while i < 128 {
+            src[i] = u8((i * 37 + 13) % 256)
+            i += 1
+        }
+
+        // Test various source/dest offsets (aligned and misaligned) and lengths
+        offsets: [i32; 5] = [0, 1, 3, 7, 8]
+        lengths: [i32; 7] = [0, 1, 7, 8, 15, 16, 63]
+        for so in offsets {
+            for doff in offsets {
+                for n in lengths {
+                    _ := ds.dlibc_memset(addr_of(&mut dst[0]), 0xA5, usize(128))
+                    ret := ds.dlibc_memcpy(addr_of(&mut dst[doff]), addr_of(&src[so]), usize(n))
+                    assert(ret.addr() == addr_of(&dst[doff]).addr())
+                    assert(ds.dlibc_memcmp(addr_of(&dst[doff]), addr_of(&src[so]), usize(n)) == 0)
+                    assert(ds.dlibc_bcmp(addr_of(&dst[doff]), addr_of(&src[so]), usize(n)) == 0)
+                    // Check sentinels before and after copied slice
+                    if doff > 0 { assert(dst[doff - 1] == 0xA5) }
+                    if doff + n < 128 { assert(dst[doff + n] == 0xA5) }
+                }
+            }
+        }
+
+        // Unsigned byte comparison in memcmp (> 0x7F must sort above < 0x80)
+        lo: [u8; 4] = [0x01, 0x02, 0x7F, 0x00]
+        hi: [u8; 4] = [0x01, 0x02, 0x80, 0x00]
+        assert(ds.dlibc_memcmp(addr_of(&lo[0]), addr_of(&hi[0]), usize(4)) < 0)
+        assert(ds.dlibc_memcmp(addr_of(&hi[0]), addr_of(&lo[0]), usize(4)) > 0)
+        assert(ds.dlibc_memcmp(addr_of(&lo[0]), addr_of(&hi[0]), usize(2)) == 0)
+        assert(ds.dlibc_memcmp(addr_of(&lo[0]), addr_of(&hi[0]), usize(0)) == 0)
+
+        // memset wraps value to unsigned char
+        _ := ds.dlibc_memset(addr_of(&mut dst[0]), 0xA5, usize(128))
+        _ := ds.dlibc_memset(addr_of(&mut dst[3]), 0x1FF, usize(25))
+        mut k := 3
+        while k < 28 {
+            assert(dst[k] == 0xFF)
+            k += 1
+        }
+        assert(dst[2] == 0xA5)
+        assert(dst[28] == 0xA5)
+
+        // bzero & explicit_bzero
+        ds.dlibc_bzero(addr_of(&mut dst[5]), usize(10))
+        assert(dst[4] == 0xFF)
+        assert(dst[15] == 0xFF)
+        k = 5
+        while k < 15 {
+            assert(dst[k] == 0)
+            k += 1
+        }
+        _ := ds.dlibc_memset(addr_of(&mut dst[0]), 0x55, usize(40))
+        ds.dlibc_explicit_bzero(addr_of(&mut dst[1]), usize(33))
+        assert(dst[0] == 0x55)
+        assert(dst[34] == 0x55)
+        k = 1
+        while k < 34 {
+            assert(dst[k] == 0)
+            k += 1
+        }
+    }
+}
+
+@test fn test_memmove_overlap_both_directions() {
+    unsafe {
+        mut buf: [u8; 96] = [0; 96]
+        shifts: [i32; 7] = [0, 1, 2, 7, 8, 13, 31]
+        lengths: [i32; 6] = [0, 1, 7, 16, 33, 48]
+
+        // Forward overlap (dst < src)
+        for shift in shifts {
+            for n in lengths {
+                mut i := 0
+                while i < 96 {
+                    buf[i] = u8(i + 1)
+                    i += 1
+                }
+                _ := ds.dlibc_memmove(addr_of(&mut buf[1]), addr_of(&buf[1 + shift]), usize(n))
+                i = 0
+                while i < n {
+                    assert(buf[1 + i] == u8(1 + shift + i + 1))
+                    i += 1
+                }
+            }
+        }
+
+        // Backward overlap (dst > src) including aligned word fast path
+        for shift in shifts {
+            for n in lengths {
+                mut i := 0
+                while i < 96 {
+                    buf[i] = u8(i + 1)
+                    i += 1
+                }
+                ds.dlibc_bcopy(addr_of(&buf[3]), addr_of(&mut buf[3 + shift]), usize(n))
+                i = 0
+                while i < n {
+                    assert(buf[3 + shift + i] == u8(3 + i + 1))
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+@test fn test_memchr_memrchr_memccpy() {
+    unsafe {
+        sb: [u8; 26] = [
+            97, 98, 99, 0, 100, 101, 102, 103, 104, 105, 106, 107, 108,
+            109, 110, 111, 112, 88, 114, 115, 116, 117, 118, 88, 121, 122,
+        ]
+        s := addr_of(&sb[0])
+        assert(ds.dlibc_memchr(s, 0, usize(10)).addr() == s.add(usize(3)).addr())
+        assert(ds.dlibc_memchr(s, 88, usize(26)).addr() == s.add(usize(17)).addr()) // 'X'
+        assert(ds.dlibc_memchr(s, 88, usize(17)).is_null())
+        assert(ds.dlibc_memchr(s, 0x100 + 97, usize(5)).addr() == s.addr()) // 'a' masked to byte
+        assert(ds.dlibc_memchr(s, 97, usize(0)).is_null())
+
+        // High bytes and SWAR false-positive boundary tests
+        mut buf: [u8; 40] = [0x01; 40]
+        buf[0] = 0x80
+        buf[7] = 0x02
+        buf[15] = 0xFE
+        buf[23] = 0x00
+        buf[31] = 0xFE
+        assert(ds.dlibc_memchr(addr_of(&buf[0]), 0x00, usize(40)).addr() == addr_of(&buf[23]).addr())
+        assert(ds.dlibc_memchr(addr_of(&buf[0]), 0xFE, usize(40)).addr() == addr_of(&buf[15]).addr())
+        assert(ds.dlibc_memrchr(addr_of(&buf[0]), 0xFE, usize(40)).addr() == addr_of(&buf[31]).addr())
+        assert(ds.dlibc_memrchr(addr_of(&buf[0]), 0x80, usize(40)).addr() == addr_of(&buf[0]).addr())
+        assert(ds.dlibc_memrchr(addr_of(&buf[0]), 0xAA, usize(40)).is_null())
+        assert(ds.dlibc_memrchr(addr_of(&buf[0]), 0x01, usize(0)).is_null())
+
+        // memccpy stops right after target byte and returns dst + i + 1
+        mut out: [u8; 16] = [0xEE; 16]
+        src := c"hello:world".as_ptr().cast<u8>()
+        p := ds.dlibc_memccpy(addr_of(&mut out[0]), src, 58, usize(11)) // ':'
+        assert(p.addr() == addr_of(&out[6]).addr())
+        assert(out[5] == 58)
+        assert(out[6] == 0xEE)
+
+        p2 := ds.dlibc_memccpy(addr_of(&mut out[0]), src, 90, usize(5)) // 'Z' not found
+        assert(p2.is_null())
+        assert(ds.dlibc_memcmp(addr_of(&out[0]), src, usize(5)) == 0)
+    }
+}
+
+// =============================================================================
+// Byte strings: length, copy, concat, compare, search, tokenize
+// =============================================================================
+
+@test fn test_strlen_strnlen_copy_concat() {
+    unsafe {
+        // Test empty + every length 0..=40 at multiple alignments (SWAR word boundaries)
+        mut storage: [u8; 64] = [0; 64]
+        for off in 0..8 {
+            for len in 0..40 {
+                mut k := 0
+                while k < len {
+                    storage[off + k] = u8(65 + (k % 26))
+                    k += 1
+                }
+                storage[off + len] = 0
+                p := addr_of(&storage[off])
+                assert(ds.dlibc_strlen(p) == usize(len))
+                assert(ds.dlibc_strnlen(p, usize(len + 5)) == usize(len))
+                assert(ds.dlibc_strnlen(p, usize(len)) == usize(len))
+                if len > 0 {
+                    assert(ds.dlibc_strnlen(p, usize(len - 1)) == usize(len - 1))
+                }
+            }
+        }
+
+        // strcpy / stpcpy
+        mut buf: [u8; 32] = [0xAA; 32]
+        end := ds.dlibc_stpcpy(addr_of(&mut buf[0]), c"hello".as_ptr().cast<u8>())
+        assert(end.addr() == addr_of(&buf[5]).addr())
+        assert(end.read() == 0)
+        assert(cstr_eq(addr_of(&buf[0]), c"hello".as_ptr().cast<u8>()))
+
+        _ := ds.dlibc_strcpy(addr_of(&mut buf[0]), c"".as_ptr().cast<u8>())
+        assert(buf[0] == 0)
+
+        // strncpy / stpncpy zero-padding and non-termination when src.len >= n
+        _ := ds.dlibc_memset(addr_of(&mut buf[0]), 0xCC, usize(16))
+        p1 := ds.dlibc_stpncpy(addr_of(&mut buf[0]), c"abc".as_ptr().cast<u8>(), usize(8))
+        assert(p1.addr() == addr_of(&buf[3]).addr())
+        assert(buf[0] == 97 && buf[1] == 98 && buf[2] == 99)
+        mut k := 3
+        while k < 8 {
+            assert(buf[k] == 0)
+            k += 1
+        }
+        assert(buf[8] == 0xCC)
+
+        _ := ds.dlibc_memset(addr_of(&mut buf[0]), 0xDD, usize(16))
+        p2 := ds.dlibc_stpncpy(addr_of(&mut buf[0]), c"abcdef".as_ptr().cast<u8>(), usize(4))
+        assert(p2.addr() == addr_of(&buf[4]).addr())
+        assert(ds.dlibc_memcmp(addr_of(&buf[0]), c"abcd".as_ptr().cast<u8>(), usize(4)) == 0)
+        assert(buf[4] == 0xDD)
+
+        _ := ds.dlibc_strncpy(addr_of(&mut buf[0]), c"x".as_ptr().cast<u8>(), usize(5))
+        assert(buf[0] == 120 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 && buf[4] == 0)
+
+        // strlcpy / strlcat
+        assert(ds.dlibc_strlcpy(addr_of(&mut buf[0]), c"abcdef".as_ptr().cast<u8>(), usize(0)) == usize(6))
+        assert(ds.dlibc_strlcpy(addr_of(&mut buf[0]), c"abcdef".as_ptr().cast<u8>(), usize(4)) == usize(6))
+        assert(cstr_eq(addr_of(&buf[0]), c"abc".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strlcat(addr_of(&mut buf[0]), c"12345".as_ptr().cast<u8>(), usize(6)) == usize(8))
+        assert(cstr_eq(addr_of(&buf[0]), c"abc12".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strlcat(addr_of(&mut buf[0]), c"zz".as_ptr().cast<u8>(), usize(3)) == usize(5)) // size <= dlen
+
+        // strcat / strncat
+        _ := ds.dlibc_strcpy(addr_of(&mut buf[0]), c"foo".as_ptr().cast<u8>())
+        _ := ds.dlibc_strcat(addr_of(&mut buf[0]), c"bar".as_ptr().cast<u8>())
+        assert(cstr_eq(addr_of(&buf[0]), c"foobar".as_ptr().cast<u8>()))
+        _ := ds.dlibc_strncat(addr_of(&mut buf[0]), c"BAZQUX".as_ptr().cast<u8>(), usize(3))
+        assert(cstr_eq(addr_of(&buf[0]), c"foobarBAZ".as_ptr().cast<u8>()))
+        _ := ds.dlibc_strncat(addr_of(&mut buf[0]), c"!".as_ptr().cast<u8>(), usize(10))
+        assert(cstr_eq(addr_of(&buf[0]), c"foobarBAZ!".as_ptr().cast<u8>()))
+    }
+}
+
+@test fn test_compare_and_case() {
+    unsafe {
+        assert(ds.dlibc_strcmp(c"".as_ptr().cast<u8>(), c"".as_ptr().cast<u8>()) == 0)
+        assert(ds.dlibc_strcmp(c"abc".as_ptr().cast<u8>(), c"abc".as_ptr().cast<u8>()) == 0)
+        assert(ds.dlibc_strcmp(c"abc".as_ptr().cast<u8>(), c"abd".as_ptr().cast<u8>()) < 0)
+        assert(ds.dlibc_strcmp(c"ab".as_ptr().cast<u8>(), c"abc".as_ptr().cast<u8>()) < 0)
+        b7f: [u8; 2] = [0x7F, 0]
+        b80: [u8; 2] = [0x80, 0]
+        assert(ds.dlibc_strcmp(addr_of(&b7f[0]), addr_of(&b80[0])) < 0)
+        assert(ds.dlibc_strcoll(c"abc".as_ptr().cast<u8>(), c"abc".as_ptr().cast<u8>()) == 0)
+
+        assert(ds.dlibc_strncmp(c"abcdef".as_ptr().cast<u8>(), c"abcXYZ".as_ptr().cast<u8>(), usize(3)) == 0)
+        assert(ds.dlibc_strncmp(c"abcdef".as_ptr().cast<u8>(), c"abcXYZ".as_ptr().cast<u8>(), usize(4)) > 0)
+        assert(ds.dlibc_strncmp(c"a".as_ptr().cast<u8>(), c"b".as_ptr().cast<u8>(), usize(0)) == 0)
+
+        assert(ds.dlibc_strcasecmp(c"Hello, World!".as_ptr().cast<u8>(), c"hELLO, wORLD!".as_ptr().cast<u8>()) == 0)
+        assert(ds.dlibc_strcasecmp(c"abc".as_ptr().cast<u8>(), c"ABD".as_ptr().cast<u8>()) < 0)
+        assert(ds.dlibc_strcasecmp(c"ab".as_ptr().cast<u8>(), c"ABC".as_ptr().cast<u8>()) < 0)
+        assert(ds.dlibc_strncasecmp(c"FoObAr".as_ptr().cast<u8>(), c"fOoBaZ".as_ptr().cast<u8>(), usize(5)) == 0)
+        assert(ds.dlibc_strncasecmp(c"FoObAr".as_ptr().cast<u8>(), c"fOoBaZ".as_ptr().cast<u8>(), usize(6)) < 0)
+        assert(ds.dlibc_strncasecmp(c"A".as_ptr().cast<u8>(), c"Z".as_ptr().cast<u8>(), usize(0)) == 0)
+
+        mut xbuf: [u8; 16] = [0xAA; 16]
+        assert(ds.dlibc_strxfrm(addr_of(&mut xbuf[0]), c"hi".as_ptr().cast<u8>(), usize(2)) == usize(2))
+        assert(ds.dlibc_strxfrm(addr_of(&mut xbuf[0]), c"hi".as_ptr().cast<u8>(), usize(3)) == usize(2))
+        assert(cstr_eq(addr_of(&xbuf[0]), c"hi".as_ptr().cast<u8>()))
+    }
+}
+
+@test fn test_strstr_memmem_twoway_and_oracle() {
+    unsafe {
+        h := c"mississippi".as_ptr().cast<u8>()
+        assert(ds.dlibc_strstr(h, c"".as_ptr().cast<u8>()).addr() == h.addr())
+        assert(ds.dlibc_strstr(h, c"m".as_ptr().cast<u8>()).addr() == h.addr())
+        assert(ds.dlibc_strstr(h, c"issi".as_ptr().cast<u8>()).addr() == h.add(usize(1)).addr())
+        assert(ds.dlibc_strstr(h, c"issip".as_ptr().cast<u8>()).addr() == h.add(usize(4)).addr())
+        assert(ds.dlibc_strstr(h, c"ppi".as_ptr().cast<u8>()).addr() == h.add(usize(8)).addr())
+        assert(ds.dlibc_strstr(h, c"ppix".as_ptr().cast<u8>()).is_null())
+        assert(ds.dlibc_strstr(c"".as_ptr().cast<u8>(), c"a".as_ptr().cast<u8>()).is_null())
+        assert(ds.dlibc_strstr(c"".as_ptr().cast<u8>(), c"".as_ptr().cast<u8>()).addr() == c"".as_ptr().addr())
+
+        // Periodic and tricky Two-Way patterns
+        assert(ds.dlibc_strstr(c"abbaba".as_ptr().cast<u8>(), c"aba".as_ptr().cast<u8>()).addr() == c"abbaba".as_ptr().add(usize(3)).addr())
+        assert(ds.dlibc_strstr(c"abababac".as_ptr().cast<u8>(), c"ababac".as_ptr().cast<u8>()).addr() == c"abababac".as_ptr().add(usize(2)).addr())
+        assert(ds.dlibc_strstr(c"aabaabaabaac".as_ptr().cast<u8>(), c"aabaac".as_ptr().cast<u8>()).addr() == c"aabaabaabaac".as_ptr().add(usize(6)).addr())
+        assert(ds.dlibc_strstr(c"abcabcabd".as_ptr().cast<u8>(), c"abcabd".as_ptr().cast<u8>()).addr() == c"abcabcabd".as_ptr().add(usize(3)).addr())
+
+        // strcasestr
+        assert(ds.dlibc_strcasestr(c"Hello, MiSsIsSiPpI!".as_ptr().cast<u8>(), c"iSsIp".as_ptr().cast<u8>()).addr() == c"Hello, MiSsIsSiPpI!".as_ptr().add(usize(11)).addr())
+        assert(ds.dlibc_strcasestr(c"abc".as_ptr().cast<u8>(), c"D".as_ptr().cast<u8>()).is_null())
+        assert(ds.dlibc_strcasestr(c"abc".as_ptr().cast<u8>(), c"".as_ptr().cast<u8>()).addr() == c"abc".as_ptr().addr())
+
+        // Stress test memmem on hostile periodic haystack with embedded NULs vs brute force
+        mut hay: [u8; 256] = [97; 256] // 'a'
+        hay[255] = 98 // 'b'
+        mut ndl: [u8; 64] = [97; 64]
+        ndl[63] = 98
+        res := ds.dlibc_memmem(addr_of(&hay[0]), usize(256), addr_of(&ndl[0]), usize(64))
+        assert(res.addr() == addr_of(&hay[192]).addr())
+
+        // Exhaustive small binary-alphabet oracle check: all needles len 0..=4 in tricky haystack
+        bin_hay: [u8; 16] = [0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 1]
+        mut pat: [u8; 4] = [0; 4]
+        for nlen in 0..=4 {
+            limit := 1.shl(nlen)
+            mut bits := 0
+            while bits < limit {
+                mut k := 0
+                while k < nlen {
+                    pat[k] = u8(bits.shr(k).bit_and(1))
+                    k += 1
+                }
+                got := ds.dlibc_memmem(addr_of(&bin_hay[0]), usize(16), addr_of(&pat[0]), usize(nlen))
+                exp := brute_memmem(addr_of(&bin_hay[0]), usize(16), addr_of(&pat[0]), usize(nlen))
+                if exp == SIZE_ERR {
+                    assert(got.is_null())
+                } else {
+                    assert(!got.is_null())
+                    assert(got.addr().wrapping_sub(addr_of(&bin_hay[0]).addr()) == exp)
+                }
+                bits += 1
+            }
+        }
+    }
+}
+
+@test fn test_strchr_span_strsep_strtok() {
+    unsafe {
+        s := c"ababa".as_ptr().cast<u8>()
+        assert(ds.dlibc_strchr(s, 98).addr() == s.add(usize(1)).addr())
+        assert(ds.dlibc_index(s, 98).addr() == s.add(usize(1)).addr())
+        assert(ds.dlibc_strchr(s, 0).addr() == s.add(usize(5)).addr())
+        assert(ds.dlibc_strchr(s, 122).is_null())
+        assert(ds.dlibc_strchrnul(s, 122).addr() == s.add(usize(5)).addr())
+        assert(ds.dlibc_strrchr(s, 97).addr() == s.add(usize(4)).addr())
+        assert(ds.dlibc_rindex(s, 98).addr() == s.add(usize(3)).addr())
+        assert(ds.dlibc_strrchr(s, 0).addr() == s.add(usize(5)).addr())
+        assert(ds.dlibc_strrchr(s, 122).is_null())
+
+        t := c"12345abcde".as_ptr().cast<u8>()
+        assert(ds.dlibc_strspn(t, c"0123456789".as_ptr().cast<u8>()) == usize(5))
+        assert(ds.dlibc_strspn(t, c"1".as_ptr().cast<u8>()) == usize(1))
+        assert(ds.dlibc_strspn(t, c"".as_ptr().cast<u8>()) == usize(0))
+        assert(ds.dlibc_strcspn(t, c"cb".as_ptr().cast<u8>()) == usize(6))
+        assert(ds.dlibc_strcspn(t, c"c".as_ptr().cast<u8>()) == usize(7))
+        assert(ds.dlibc_strcspn(t, c"".as_ptr().cast<u8>()) == usize(10))
+        assert(ds.dlibc_strpbrk(t, c"xyzb".as_ptr().cast<u8>()).addr() == t.add(usize(6)).addr())
+        assert(ds.dlibc_strpbrk(t, c"xyz".as_ptr().cast<u8>()).is_null())
+
+        // strsep preserves empty fields
+        mut sep_buf: [u8; 16] = [97, 44, 44, 98, 44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] // "a,,b,"
+        mut cursor: *mut u8 = addr_of(&mut sep_buf[0])
+        delim := c",".as_ptr().cast<u8>()
+        assert(cstr_eq(ds.dlibc_strsep(addr_of(&mut cursor), delim).cast_const(), c"a".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strsep(addr_of(&mut cursor), delim).cast_const(), c"".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strsep(addr_of(&mut cursor), delim).cast_const(), c"b".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strsep(addr_of(&mut cursor), delim).cast_const(), c"".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strsep(addr_of(&mut cursor), delim).is_null())
+
+        // strtok_r skips leading and repeated delimiters
+        mut tok_buf: [u8; 32] = [0; 32]
+        _ := ds.dlibc_strcpy(addr_of(&mut tok_buf[0]), c"  alpha,,beta; gamma  ".as_ptr().cast<u8>())
+        td := c" ,;".as_ptr().cast<u8>()
+        mut save: *mut u8 = __ffi_from_addr(usize(0))
+        null_p: *mut u8 = __ffi_from_addr(usize(0))
+        assert(cstr_eq(ds.dlibc_strtok_r(addr_of(&mut tok_buf[0]), td, addr_of(&mut save)).cast_const(), c"alpha".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strtok_r(null_p, td, addr_of(&mut save)).cast_const(), c"beta".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strtok_r(null_p, td, addr_of(&mut save)).cast_const(), c"gamma".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strtok_r(null_p, td, addr_of(&mut save)).is_null())
+
+        // Non-reentrant strtok wrapper
+        mut tok_buf2: [u8; 16] = [0; 16]
+        _ := ds.dlibc_strcpy(addr_of(&mut tok_buf2[0]), c":one:two:".as_ptr().cast<u8>())
+        assert(cstr_eq(ds.dlibc_strtok(addr_of(&mut tok_buf2[0]), c":".as_ptr().cast<u8>()).cast_const(), c"one".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strtok(null_p, c":".as_ptr().cast<u8>()).cast_const(), c"two".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strtok(null_p, c":".as_ptr().cast<u8>()).is_null())
+
+        // All-delimiter input and empty-string strrchr
+        mut only_del: [u8; 4] = [44, 44, 44, 0]
+        assert(ds.dlibc_strtok_r(addr_of(&mut only_del[0]), c",".as_ptr().cast<u8>(), addr_of(&mut save)).is_null())
+        empty := c"".as_ptr().cast<u8>()
+        assert(ds.dlibc_strrchr(empty, 97).is_null())
+        assert(ds.dlibc_strrchr(empty, 0).addr() == empty.addr())
+    }
+}
+
+@test fn test_ffs_strerror_strsignal() {
+    assert(ds.dlibc_ffs(0) == 0)
+    assert(ds.dlibc_ffs(1) == 1)
+    assert(ds.dlibc_ffs(0x80) == 8)
+    assert(ds.dlibc_ffs(-2147483648) == 32)
+    assert(ds.dlibc_ffsl(0) == 0)
+    assert(ds.dlibc_ffsl(1) == 1)
+    assert(ds.dlibc_ffsl(-9223372036854775808) == 64)
+    assert(ds.dlibc_ffsll(i64(1).shl(40)) == 41)
+
+    unsafe {
+        assert(cstr_eq(ds.dlibc_strerror(2), c"No such file or directory".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strerror(22), c"Invalid argument".as_ptr().cast<u8>()))
+        assert(cstr_eq(ds.dlibc_strerror(9999), c"Unknown error".as_ptr().cast<u8>()))
+
+        mut errbuf: [u8; 64] = [0; 64]
+        assert(ds.dlibc_strerror_r(22, addr_of(&mut errbuf[0]), usize(64)) == 0)
+        assert(cstr_eq(addr_of(&errbuf[0]), c"Invalid argument".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strerror_r(22, addr_of(&mut errbuf[0]), usize(5)) == 34) // ERANGE
+        assert(cstr_eq(addr_of(&errbuf[0]), c"Inva".as_ptr().cast<u8>()))
+        assert(ds.dlibc_strerror_r(22, addr_of(&mut errbuf[0]), usize(0)) == 34)
+        assert(ds.dlibc_strerror_r(9999, addr_of(&mut errbuf[0]), usize(64)) == 22) // EINVAL
+
+        assert(ds.dlibc_strlen(ds.dlibc_strsignal(9)) > usize(0))
+        assert(cstr_eq(ds.dlibc_strsignal(999), c"Unknown signal".as_ptr().cast<u8>()))
+    }
+}
+
+// =============================================================================
+// UTF-8 / multibyte / UTF-16 / UTF-32 conversions
+// =============================================================================
+
+@test fn test_utf8_valid_invalid_overlong_surrogate_and_split() {
+    unsafe {
+        mut wc: i32 = 0
+        mut st := dw.DlibcMbstate { count: 0, partial: 0 }
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+        assert(dw.dlibc_btowc(65) == 65)
+        assert(dw.dlibc_btowc(0x80) == -1)
+        assert(dw.dlibc_btowc(-1) == -1)
+        assert(dw.dlibc_wctob(65) == 65)
+        assert(dw.dlibc_wctob(0x80) == -1)
+
+        // Valid NUL, ASCII, 2-byte (U+00E9), 3-byte (U+20AC), 4-byte emoji (U+1F600)
+        nul: [u8; 1] = [0]
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&nul[0]), usize(1), addr_of(&mut st)) == usize(0))
+        assert(wc == 0)
+
+        e_acute: [u8; 2] = [0xC3, 0xA9]
+        assert(dw.dlibc_mbtowc(addr_of(&mut wc), addr_of(&e_acute[0]), usize(2)) == 2)
+        assert(wc == 0x00E9)
+        assert(dw.dlibc_mblen(addr_of(&e_acute[0]), usize(2)) == 2)
+
+        euro: [u8; 3] = [0xE2, 0x82, 0xAC]
+        assert(dw.dlibc_mbtowc(addr_of(&mut wc), addr_of(&euro[0]), usize(3)) == 3)
+        assert(wc == 0x20AC)
+
+        emoji: [u8; 4] = [0xF0, 0x9F, 0x98, 0x80]
+        assert(dw.dlibc_mbtowc(addr_of(&mut wc), addr_of(&emoji[0]), usize(4)) == 4)
+        assert(wc == 0x1F600)
+
+        // Incremental split-byte mbrtowc for 4-byte emoji (1 byte at a time)
+        st = dw.DlibcMbstate { count: 0, partial: 0 }
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[0]), usize(1), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 0)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[1]), usize(1), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[2]), usize(1), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[3]), usize(1), addr_of(&mut st)) == usize(1))
+        assert(wc == 0x1F600)
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+
+        // Split 2 + 2
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[0]), usize(2), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbrlen(addr_of(&emoji[2]), usize(2), addr_of(&mut st)) == usize(2))
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+
+        // n == 0 returns SIZE_INCOMPLETE without altering state
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[0]), usize(0), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+
+        // Overlong sequences MUST fail with SIZE_ERR
+        over2: [u8; 2] = [0xC0, 0xAF]
+        over2b: [u8; 2] = [0xC1, 0xBF]
+        over3: [u8; 3] = [0xE0, 0x9F, 0xBF]
+        over4: [u8; 4] = [0xF0, 0x8F, 0xBF, 0xBF]
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&over2[0]), usize(2), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&over2b[0]), usize(2), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&over3[0]), usize(3), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&over4[0]), usize(4), addr_of(&mut st)) == SIZE_ERR)
+
+        // Split overlong 3-byte (0xE0 followed by 0x9F) must fail immediately on 2nd byte
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&over3[0]), usize(1), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&over3[1]), usize(1), addr_of(&mut st)) == SIZE_ERR)
+
+        // Surrogates U+D800..=U+DFFF MUST fail
+        surr_lo: [u8; 3] = [0xED, 0xA0, 0x80]
+        surr_hi: [u8; 3] = [0xED, 0xBF, 0xBF]
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&surr_lo[0]), usize(3), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&surr_hi[0]), usize(3), addr_of(&mut st)) == SIZE_ERR)
+
+        // > U+10FFFF MUST fail
+        above_max: [u8; 4] = [0xF4, 0x90, 0x80, 0x80]
+        lead_f5: [u8; 4] = [0xF5, 0x80, 0x80, 0x80]
+        lone_cont: [u8; 1] = [0x80]
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&above_max[0]), usize(4), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&lead_f5[0]), usize(4), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&lone_cont[0]), usize(1), addr_of(&mut st)) == SIZE_ERR)
+
+        // Exact max scalar U+10FFFF must succeed and round-trip via wcrtomb
+        max_utf8: [u8; 4] = [0xF4, 0x8F, 0xBF, 0xBF]
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&max_utf8[0]), usize(4), addr_of(&mut st)) == usize(4))
+        assert(wc == 0x10FFFF)
+
+        // mbrtowc(NULL, NULL, 0, &st) resets pending partial state and returns SIZE_ERR
+        assert(dw.dlibc_mbrtowc(addr_of(&mut wc), addr_of(&emoji[0]), usize(1), addr_of(&mut st)) == SIZE_INCOMPLETE)
+        assert(dw.dlibc_mbrtowc(__ffi_from_addr(usize(0)), __ffi_from_addr(usize(0)), usize(0), addr_of(&mut st)) == SIZE_ERR)
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+
+        // mbsrtowcs stops at invalid byte and leaves *src pointing at it
+        bad_seq: [u8; 4] = [0x41, 0xC0, 0xAF, 0x00]
+        mut bad_src: *const u8 = addr_of(&bad_seq[0])
+        mut bad_out: [i32; 4] = [0; 4]
+        assert(dw.dlibc_mbsrtowcs(addr_of(&mut bad_out[0]), addr_of(&mut bad_src), usize(4), addr_of(&mut st)) == SIZE_ERR)
+        assert(bad_out[0] == 0x41)
+        assert(bad_src.addr() == addr_of(&bad_seq[1]).addr())
+        mut enc: [u8; 4] = [0; 4]
+        assert(dw.dlibc_wcrtomb(addr_of(&mut enc[0]), 0x10FFFF, addr_of(&mut st)) == usize(4))
+        assert(ds.dlibc_memcmp(addr_of(&enc[0]), addr_of(&max_utf8[0]), usize(4)) == 0)
+        assert(dw.dlibc_wctomb(addr_of(&mut enc[0]), 0xD800) == -1)
+        assert(dw.dlibc_wctomb(addr_of(&mut enc[0]), 0x110000) == -1)
+        assert(dw.dlibc_wctomb(addr_of(&mut enc[0]), -1) == -1)
+        assert(dw.dlibc_mblen(__ffi_from_addr(usize(0)), usize(0)) == 0)
+        assert(dw.dlibc_mbtowc(addr_of(&mut wc), __ffi_from_addr(usize(0)), usize(0)) == 0)
+        assert(dw.dlibc_wctomb(__ffi_from_addr(usize(0)), 0) == 0)
+    }
+}
+
+@test fn test_mbstowcs_wcstombs_mbsnrtowcs_and_utf16_utf32() {
+    unsafe {
+        // "Aé€😀\0" = 1 + 2 + 3 + 4 + 1 = 11 bytes
+        src: [u8; 11] = [0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80, 0x00]
+        mut wout: [i32; 8] = [0; 8]
+        cnt := dw.dlibc_mbstowcs(addr_of(&mut wout[0]), addr_of(&src[0]), usize(8))
+        assert(cnt == usize(4))
+        assert(wout[0] == 0x41)
+        assert(wout[1] == 0x00E9)
+        assert(wout[2] == 0x20AC)
+        assert(wout[3] == 0x1F600)
+        assert(wout[4] == 0)
+
+        // Query length with dst == NULL
+        assert(dw.dlibc_mbstowcs(__ffi_from_addr(usize(0)), addr_of(&src[0]), usize(0)) == usize(4))
+        assert(dw.dlibc_wcstombs(__ffi_from_addr(usize(0)), addr_of(&wout[0]), usize(0)) == usize(10))
+
+        // Round-trip back to UTF-8 and check partial-char non-truncation bound
+        mut bout: [u8; 16] = [0xAA; 16]
+        bcnt := dw.dlibc_wcstombs(addr_of(&mut bout[0]), addr_of(&wout[0]), usize(16))
+        assert(bcnt == usize(10))
+        assert(ds.dlibc_memcmp(addr_of(&bout[0]), addr_of(&src[0]), usize(11)) == 0)
+
+        // Cap at 5 bytes: 'A' (1) + 'é' (2) = 3 bytes ('€' needs 3 more, won't fit!)
+        _ := ds.dlibc_memset(addr_of(&mut bout[0]), 0xBB, usize(16))
+        mut wsrc: *const i32 = addr_of(&wout[0])
+        mut st := dw.DlibcMbstate { count: 0, partial: 0 }
+        bpart := dw.dlibc_wcsrtombs(addr_of(&mut bout[0]), addr_of(&mut wsrc), usize(5), addr_of(&mut st))
+        assert(bpart == usize(3))
+        assert(bout[3] == 0xBB)
+        assert(wsrc.addr() == addr_of(&wout[2]).addr())
+
+        // mbsnrtowcs split right inside 4-byte emoji (8 bytes: A, é, €, F0, 9F)
+        mut psrc: *const u8 = addr_of(&src[0])
+        st = dw.DlibcMbstate { count: 0, partial: 0 }
+        n1 := dw.dlibc_mbsnrtowcs(addr_of(&mut wout[0]), addr_of(&mut psrc), usize(8), usize(8), addr_of(&mut st))
+        assert(n1 == usize(3))
+        assert(psrc.addr() == addr_of(&src[8]).addr())
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 0)
+        n2 := dw.dlibc_mbsnrtowcs(addr_of(&mut wout[3]), addr_of(&mut psrc), usize(3), usize(5), addr_of(&mut st))
+        assert(n2 == usize(1))
+        assert(wout[3] == 0x1F600)
+        assert(wout[4] == 0)
+        assert(psrc.is_null())
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+
+        // wcsnrtombs limit by nwc
+        mut wsrc2: *const i32 = addr_of(&wout[0])
+        b2 := dw.dlibc_wcsnrtombs(addr_of(&mut bout[0]), addr_of(&mut wsrc2), usize(2), usize(16), addr_of(&mut st))
+        assert(b2 == usize(3))
+        assert(wsrc2.addr() == addr_of(&wout[2]).addr())
+
+        // mbrtoc16 / c16rtomb surrogate pair for U+1F600 (D83D DE00)
+        emoji: [u8; 4] = [0xF0, 0x9F, 0x98, 0x80]
+        mut c16: u16 = 0
+        st = dw.DlibcMbstate { count: 0, partial: 0 }
+        r1 := dw.dlibc_mbrtoc16(addr_of(&mut c16), addr_of(&emoji[0]), usize(4), addr_of(&mut st))
+        assert(r1 == usize(4))
+        assert(c16 == 0xD83D)
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 0)
+        r2 := dw.dlibc_mbrtoc16(addr_of(&mut c16), addr_of(&emoji[0]), usize(0), addr_of(&mut st))
+        assert(r2 == SIZE_SURROGATE)
+        assert(c16 == 0xDE00)
+        assert(dw.dlibc_mbsinit(addr_of(&st)) == 1)
+
+        mut rt: [u8; 4] = [0; 4]
+        assert(dw.dlibc_c16rtomb(addr_of(&mut rt[0]), 0xD83D, addr_of(&mut st)) == usize(0))
+        assert(dw.dlibc_c16rtomb(addr_of(&mut rt[0]), 0xDE00, addr_of(&mut st)) == usize(4))
+        assert(ds.dlibc_memcmp(addr_of(&rt[0]), addr_of(&emoji[0]), usize(4)) == 0)
+        // Lone low surrogate fails
+        assert(dw.dlibc_c16rtomb(addr_of(&mut rt[0]), 0xDE00, addr_of(&mut st)) == SIZE_ERR)
+
+        // mbrtoc32 / c32rtomb
+        mut c32: u32 = 0
+        assert(dw.dlibc_mbrtoc32(addr_of(&mut c32), addr_of(&emoji[0]), usize(4), addr_of(&mut st)) == usize(4))
+        assert(c32 == 0x1F600)
+        assert(dw.dlibc_c32rtomb(addr_of(&mut rt[0]), 0x1F600, addr_of(&mut st)) == usize(4))
+        assert(ds.dlibc_memcmp(addr_of(&rt[0]), addr_of(&emoji[0]), usize(4)) == 0)
+        assert(dw.dlibc_c32rtomb(addr_of(&mut rt[0]), 0xD800, addr_of(&mut st)) == SIZE_ERR)
+    }
+}
+
+// =============================================================================
+// Wide strings, wide memory, <wctype.h>, and wcsto*
+// =============================================================================
+
+@test fn test_wide_string_and_memory_ops() {
+    unsafe {
+        mut a: [i32; 16] = [0; 16]
+        mut b: [i32; 16] = [0; 16]
+        // "hello"
+        src: [i32; 6] = [104, 101, 108, 108, 111, 0]
+        assert(dw.dlibc_wcslen(addr_of(&src[0])) == usize(5))
+        assert(dw.dlibc_wcsnlen(addr_of(&src[0]), usize(3)) == usize(3))
+        assert(dw.dlibc_wcsnlen(addr_of(&src[0]), usize(10)) == usize(5))
+
+        wend := dw.dlibc_wcpcpy(addr_of(&mut a[0]), addr_of(&src[0]))
+        assert(wend.addr() == addr_of(&a[5]).addr())
+        assert(dw.dlibc_wcscmp(addr_of(&a[0]), addr_of(&src[0])) == 0)
+        assert(dw.dlibc_wcscoll(addr_of(&a[0]), addr_of(&src[0])) == 0)
+
+        // Compare wide signed/extreme values without overflow
+        wmax: [i32; 2] = [2147483647, 0]
+        wneg: [i32; 2] = [-1, 0]
+        assert(dw.dlibc_wcscmp(addr_of(&wneg[0]), addr_of(&wmax[0])) < 0)
+        assert(dw.dlibc_wmemcmp(addr_of(&wmax[0]), addr_of(&wneg[0]), usize(1)) > 0)
+
+        // wcpncpy / wcsncpy zero-pad
+        _ := dw.dlibc_wmemset(addr_of(&mut b[0]), 99, usize(10))
+        wp := dw.dlibc_wcpncpy(addr_of(&mut b[0]), addr_of(&src[0]), usize(8))
+        assert(wp.addr() == addr_of(&b[5]).addr())
+        assert(b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 99)
+        _ := dw.dlibc_wcsncat(addr_of(&mut b[0]), addr_of(&src[0]), usize(2))
+        assert(dw.dlibc_wcslen(addr_of(&b[0])) == usize(7))
+        assert(b[5] == 104 && b[6] == 101 && b[7] == 0)
+
+        // wmemmove overlap
+        _ := dw.dlibc_wmemmove(addr_of(&mut b[1]), addr_of(&b[0]), usize(7))
+        assert(b[1] == 104 && b[6] == 104 && b[7] == 101)
+        assert(dw.dlibc_wmemchr(addr_of(&b[0]), 101, usize(8)).addr() == addr_of(&b[2]).addr())
+        assert(dw.dlibc_wcschr(addr_of(&src[0]), 108).addr() == addr_of(&src[2]).addr())
+        assert(dw.dlibc_wcsrchr(addr_of(&src[0]), 108).addr() == addr_of(&src[3]).addr())
+        assert(dw.dlibc_wcschr(addr_of(&src[0]), 0).addr() == addr_of(&src[5]).addr())
+
+        // wcsstr (non-periodic + periodic)
+        ndl: [i32; 4] = [108, 108, 111, 0] // "llo"
+        assert(dw.dlibc_wcsstr(addr_of(&src[0]), addr_of(&ndl[0])).addr() == addr_of(&src[2]).addr())
+        assert(dw.dlibc_wcsstr(addr_of(&src[0]), addr_of(&src[5])).addr() == addr_of(&src[0]).addr())
+        whay: [i32; 9] = [0x41, 0x42, 0x41, 0x42, 0x41, 0x42, 0x41, 0x43, 0]
+        wndl: [i32; 5] = [0x41, 0x42, 0x41, 0x43, 0]
+        assert(dw.dlibc_wcsstr(addr_of(&whay[0]), addr_of(&wndl[0])).addr() == addr_of(&whay[4]).addr())
+
+        // wcsspn / wcscspn / wcspbrk / wcstok
+        acc: [i32; 3] = [104, 101, 0] // "he"
+        assert(dw.dlibc_wcsspn(addr_of(&src[0]), addr_of(&acc[0])) == usize(2))
+        rej: [i32; 2] = [111, 0] // "o"
+        assert(dw.dlibc_wcscspn(addr_of(&src[0]), addr_of(&rej[0])) == usize(4))
+        assert(dw.dlibc_wcspbrk(addr_of(&src[0]), addr_of(&rej[0])).addr() == addr_of(&src[4]).addr())
+
+        mut wt: [i32; 8] = [44, 97, 44, 44, 98, 99, 44, 0] // ",a,,bc,"
+        wd: [i32; 2] = [44, 0]
+        mut wsave: *mut i32 = __ffi_from_addr(usize(0))
+        wnull: *mut i32 = __ffi_from_addr(usize(0))
+        t1 := dw.dlibc_wcstok(addr_of(&mut wt[0]), addr_of(&wd[0]), addr_of(&mut wsave))
+        assert(t1.read() == 97 && t1.add(usize(1)).read() == 0)
+        t2 := dw.dlibc_wcstok(wnull, addr_of(&wd[0]), addr_of(&mut wsave))
+        assert(t2.read() == 98 && t2.add(usize(1)).read() == 99 && t2.add(usize(2)).read() == 0)
+        assert(dw.dlibc_wcstok(wnull, addr_of(&wd[0]), addr_of(&mut wsave)).is_null())
+        assert(dw.dlibc_wcsxfrm(addr_of(&mut a[0]), addr_of(&src[0]), usize(16)) == usize(5))
+    }
+}
+
+@test fn test_wctype_and_wcsto() {
+    // ASCII + Latin-1 + Greek + Cyrillic + CJK + control/surrogate
+    assert(dw.dlibc_iswupper(0x00C5) == 1) // Å
+    assert(dw.dlibc_iswlower(0x00E5) == 1) // å
+    assert(dw.dlibc_towlower(0x00C5) == 0x00E5)
+    assert(dw.dlibc_towupper(0x00E5) == 0x00C5)
+    assert(dw.dlibc_towupper(0x00FF) == 0x0178) // ÿ -> Ÿ
+    assert(dw.dlibc_towlower(0x0178) == 0x00FF)
+    assert(dw.dlibc_towlower(0x03A9) == 0x03C9) // Ω -> ω
+    assert(dw.dlibc_towupper(0x03C2) == 0x03A3) // ς -> Σ
+    assert(dw.dlibc_towlower(0x0416) == 0x0436) // Ж -> ж
+    assert(dw.dlibc_iswalpha(0x4E2D) == 1) // 中
+    assert(dw.dlibc_iswspace(0x3000) == 1)
+    assert(dw.dlibc_iswblank(0x0009) == 1)
+    assert(dw.dlibc_iswcntrl(0x0085) == 1)
+    assert(dw.dlibc_iswprint(0xD800) == 0)
+    assert(dw.dlibc_iswprint(0x1F600) == 1)
+    assert(dw.dlibc_iswgraph(0x0020) == 0)
+    assert(dw.dlibc_iswpunct(0x00D7) == 1) // ×
+    assert(dw.dlibc_iswalnum(0x0037) == 1)
+    assert(dw.dlibc_iswdigit(0x0039) == 1)
+    assert(dw.dlibc_iswxdigit(0x0046) == 1)
+
+    unsafe {
+        assert(dw.dlibc_iswctype(0x00C5, dw.dlibc_wctype(c"upper".as_ptr().cast<u8>())) == 1)
+        assert(dw.dlibc_wctype(c"bogus".as_ptr().cast<u8>()) == 0)
+        assert(dw.dlibc_towctrans(0x00C5, dw.dlibc_wctrans(c"tolower".as_ptr().cast<u8>())) == 0x00E5)
+        assert(dw.dlibc_towctrans(0x00E5, dw.dlibc_wctrans(c"toupper".as_ptr().cast<u8>())) == 0x00C5)
+        assert(dw.dlibc_wctrans(c"bogus".as_ptr().cast<u8>()) == 0)
+
+        // wcstol / wcstoul / wcstoll / wcstoull
+        mut end: *mut i32 = __ffi_from_addr(usize(0))
+        // "  -0x1fZ"
+        s_hex: [i32; 9] = [32, 32, 45, 48, 120, 49, 102, 90, 0]
+        assert(dw.dlibc_wcstol(addr_of(&s_hex[0]), addr_of(&mut end), 0) == -31)
+        assert(end.read() == 90) // 'Z'
+
+        // "0xZ" with base 0 or 16 consumes only '0', endptr points to 'x'
+        s_0xz: [i32; 4] = [48, 120, 90, 0]
+        assert(dw.dlibc_wcstol(addr_of(&s_0xz[0]), addr_of(&mut end), 0) == 0)
+        assert(end.read() == 120)
+        assert(dw.dlibc_wcstol(addr_of(&s_0xz[0]), addr_of(&mut end), 16) == 0)
+        assert(end.read() == 120)
+
+        // Overflow saturation (positive and negative) and exact I64_MIN
+        s_ovf: [i32; 21] = [57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 0]
+        assert(dw.dlibc_wcstoll(addr_of(&s_ovf[0]), addr_of(&mut end), 10) == 9223372036854775807)
+        assert(dw.dlibc_wcstoull(addr_of(&s_ovf[0]), addr_of(&mut end), 10) == 0xFFFFFFFFFFFFFFFF)
+        s_neg_ovf: [i32; 22] = [45, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 0]
+        assert(dw.dlibc_wcstoll(addr_of(&s_neg_ovf[0]), addr_of(&mut end), 10) == -9223372036854775808)
+        s_i64_min: [i32; 21] = [45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56, 0]
+        assert(dw.dlibc_wcstol(addr_of(&s_i64_min[0]), addr_of(&mut end), 10) == -9223372036854775808)
+
+        // Negative wrap for wcstoul: "-1" -> U64_MAX
+        s_neg1: [i32; 3] = [45, 49, 0]
+        assert(dw.dlibc_wcstoul(addr_of(&s_neg1[0]), addr_of(&mut end), 10) == 0xFFFFFFFFFFFFFFFF)
+
+        // Invalid base leaves endptr == nptr
+        assert(dw.dlibc_wcstol(addr_of(&s_neg1[0]), addr_of(&mut end), 37) == 0)
+        assert(end.addr() == addr_of(&s_neg1[0]).addr())
+    }
+}

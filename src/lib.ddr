@@ -1,0 +1,24 @@
+capability unsafe
+
+pub import .types
+pub import .errno
+pub import .os.mod as os
+pub import .ctype
+pub import .string as cstr
+pub import .wchar
+pub import .math
+pub import .complex
+pub import .fenv
+pub import .alloc
+pub import .stdlib
+pub import .search
+pub import .getopt
+pub import .stdio
+pub import .printf
+pub import .scanf
+pub import .time
+pub import .locale
+pub import .signal
+pub import .posix
+pub import .regex
+pub import .exports_prefixed

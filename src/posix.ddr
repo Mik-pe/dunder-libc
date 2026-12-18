@@ -1,0 +1,556 @@
+capability unsafe
+
+import sys
+import std.ffi as ffi
+import .types as ty
+import .errno as err
+import .os.mod as os
+
+// Core POSIX layer (<unistd.h>, <fcntl.h>, <sys/stat.h>, <sys/mman.h>, <sys/wait.h>,
+// <dirent.h>, <poll.h>). Zero Dunder heap allocations.
+
+@cfg(os = "macos")
+@link("c")
+extern "C" {
+    @link_name("ioctl")
+    fn c_ioctl(fd: i32, req: u64, ...) -> i32
+    @link_name("dirfd")
+    fn c_dirfd(dirp: *mut u8) -> i32
+}
+
+@cfg(os = "linux")
+const LINUX_SYS_IOCTL: i64 = 29
+
+const DIR_SLOTS: i32 = 64
+
+@repr(C)
+struct DlibcDirStream {
+    handle: *mut u8,
+    entry: ty.DlibcDirent,
+    in_use: i32,
+    pad: i32,
+    path: [u8; 512],
+}
+
+static mut DIR_TABLE: [DlibcDirStream; 64] = ffi.zeroed<[DlibcDirStream; 64]>()
+static mut DIR_LOCK: u32 = 0
+
+unsafe fn dir_lock_acquire() {
+    lp := ptr(addr_of_mut(DIR_LOCK).addr())
+    while sys.atomic_cas_u32(lp, u32(0), u32(1)) != u32(0) {
+        _ := os.os_yield()
+    }
+}
+
+unsafe fn dir_lock_release() {
+    sys.atomic_store_u32(ptr(addr_of_mut(DIR_LOCK).addr()), u32(0))
+}
+
+@no_alloc
+unsafe fn cstr_len_local(s: *const u8) -> usize {
+    mut n: usize = 0
+    while s.byte_add(n).read() != 0 {
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+@no_alloc
+unsafe fn cstr_starts_with(s: *const u8, prefix: *const u8) -> bool {
+    mut i: usize = 0
+    while true {
+        pb := prefix.byte_add(i).read()
+        if pb == 0 {
+            return true
+        }
+        if s.byte_add(i).read() != pb {
+            return false
+        }
+        i = i.wrapping_add(1)
+    }
+    false
+}
+
+@no_alloc
+unsafe fn copy_bytes_local(dst: *mut u8, src: *const u8, n: usize) {
+    mut i: usize = 0
+    while i < n {
+        dst.byte_add(i).write(src.byte_add(i).read())
+        i = i.wrapping_add(1)
+    }
+}
+
+pub unsafe fn dlibc_read(fd: i32, buf: *mut u8, count: usize) -> isize {
+    os.os_read(fd, buf, count)
+}
+
+pub unsafe fn dlibc_write(fd: i32, buf: *const u8, count: usize) -> isize {
+    os.os_write(fd, buf, count)
+}
+
+pub unsafe fn dlibc_open3(path: *const u8, flags: i32, mode: u32) -> i32 {
+    os.os_open(path, flags, mode)
+}
+
+pub unsafe fn dlibc_creat(path: *const u8, mode: u32) -> i32 {
+    os.os_open(path, ty.O_WRONLY.bit_or(ty.O_CREAT).bit_or(ty.O_TRUNC), mode)
+}
+
+pub unsafe fn dlibc_close(fd: i32) -> i32 {
+    os.os_close(fd)
+}
+
+pub unsafe fn dlibc_lseek(fd: i32, offset: i64, whence: i32) -> i64 {
+    os.os_lseek(fd, offset, whence)
+}
+
+pub unsafe fn dlibc_unlink(path: *const u8) -> i32 {
+    os.os_unlink(path)
+}
+
+pub unsafe fn dlibc_rename(old_path: *const u8, new_path: *const u8) -> i32 {
+    os.os_rename(old_path, new_path)
+}
+
+pub unsafe fn dlibc_mkdir(path: *const u8, mode: u32) -> i32 {
+    os.os_mkdir(path, mode)
+}
+
+pub unsafe fn dlibc_rmdir(path: *const u8) -> i32 {
+    os.os_rmdir(path)
+}
+
+pub unsafe fn dlibc_chdir(path: *const u8) -> i32 {
+    os.os_chdir(path)
+}
+
+pub unsafe fn dlibc_getcwd(buf: *mut u8, size: usize) -> *mut u8 {
+    os.os_getcwd(buf, size)
+}
+
+pub unsafe fn dlibc_dup(oldfd: i32) -> i32 {
+    os.os_dup(oldfd)
+}
+
+pub unsafe fn dlibc_dup2(oldfd: i32, newfd: i32) -> i32 {
+    os.os_dup2(oldfd, newfd)
+}
+
+pub unsafe fn dlibc_pipe(fds: *mut i32) -> i32 {
+    os.os_pipe(fds)
+}
+
+pub unsafe fn dlibc_fcntl3(fd: i32, cmd: i32, arg: usize) -> i32 {
+    os.os_fcntl(fd, cmd, i64(arg.cast_signed()))
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_ioctl3(fd: i32, req: u64, arg: *mut u8) -> i32 {
+    c_ioctl(fd, req, arg)
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_ioctl3(fd: i32, req: u64, arg: *mut u8) -> i32 {
+    r := sys.linux_syscall(LINUX_SYS_IOCTL, i64(fd), req.cast_signed(), i64(arg.addr().cast_signed()), 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return -1
+    }
+    i32(r)
+}
+
+pub unsafe fn dlibc_access(path: *const u8, mode: i32) -> i32 {
+    os.os_access(path, mode)
+}
+
+pub unsafe fn dlibc_chmod(path: *const u8, mode: u32) -> i32 {
+    os.os_chmod(path, mode)
+}
+
+pub unsafe fn dlibc_truncate(path: *const u8, length: i64) -> i32 {
+    os.os_truncate(path, length)
+}
+
+pub unsafe fn dlibc_ftruncate(fd: i32, length: i64) -> i32 {
+    os.os_ftruncate(fd, length)
+}
+
+pub unsafe fn dlibc_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> isize {
+    os.os_readlink(path, buf, bufsiz)
+}
+
+pub unsafe fn dlibc_symlink(target: *const u8, linkpath: *const u8) -> i32 {
+    os.os_symlink(target, linkpath)
+}
+
+pub unsafe fn dlibc_link(oldpath: *const u8, newpath: *const u8) -> i32 {
+    os.os_link(oldpath, newpath)
+}
+
+pub unsafe fn dlibc_fsync(fd: i32) -> i32 {
+    os.os_fsync(fd)
+}
+
+pub unsafe fn dlibc_isatty(fd: i32) -> i32 {
+    os.os_isatty(fd)
+}
+
+pub unsafe fn dlibc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 {
+    os.os_mmap(addr, len, prot, flags, fd, offset)
+}
+
+pub unsafe fn dlibc_munmap(addr: *mut u8, len: usize) -> i32 {
+    os.os_munmap(addr, len)
+}
+
+pub unsafe fn dlibc_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 {
+    os.os_mprotect(addr, len, prot)
+}
+
+pub unsafe fn dlibc_getpid() -> i32 {
+    os.os_getpid()
+}
+
+pub unsafe fn dlibc_getppid() -> i32 {
+    os.os_getppid()
+}
+
+pub unsafe fn dlibc_getuid() -> u32 {
+    os.os_getuid()
+}
+
+pub unsafe fn dlibc_geteuid() -> u32 {
+    os.os_geteuid()
+}
+
+pub unsafe fn dlibc_getgid() -> u32 {
+    os.os_getgid()
+}
+
+pub unsafe fn dlibc_getegid() -> u32 {
+    os.os_getegid()
+}
+
+pub unsafe fn dlibc_umask(mask: u32) -> u32 {
+    os.os_umask(mask)
+}
+
+pub unsafe fn dlibc_waitpid(pid: i32, status: *mut i32, options: i32) -> i32 {
+    os.os_waitpid(pid, status, options)
+}
+
+pub unsafe fn dlibc_wait(status: *mut i32) -> i32 {
+    os.os_waitpid(-1, status, 0)
+}
+
+pub unsafe fn dlibc_fork() -> i32 {
+    os.os_fork()
+}
+
+pub unsafe fn dlibc_execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32 {
+    os.os_execve(path, argv, envp)
+}
+
+pub unsafe fn dlibc_execv(path: *const u8, argv: *const *const u8) -> i32 {
+    os.os_execve(path, argv, os.os_environ().cast<*const u8>().cast_const())
+}
+
+unsafe fn find_env_value(name_prefix: *const u8) -> *const u8 {
+    envp := os.os_environ()
+    if envp.is_null() {
+        return ptr(0).cast<u8>()
+    }
+    plen := cstr_len_local(name_prefix)
+    mut i: usize = 0
+    while true {
+        entry := envp.add(i).read()
+        if entry.is_null() {
+            return ptr(0).cast<u8>()
+        }
+        if cstr_starts_with(entry.cast_const(), name_prefix) {
+            return entry.byte_add(plen).cast_const()
+        }
+        i = i.wrapping_add(1)
+    }
+    ptr(0).cast<u8>()
+}
+
+unsafe fn has_slash(s: *const u8) -> bool {
+    mut i: usize = 0
+    while true {
+        b := s.byte_add(i).read()
+        if b == 0 { return false }
+        if b == b'/' { return true }
+        i = i.wrapping_add(1)
+    }
+    false
+}
+
+pub unsafe fn dlibc_execvp(file: *const u8, argv: *const *const u8) -> i32 {
+    if file.is_null() || file.read() == 0 {
+        err.dlibc_set_errno(ty.ENOENT)
+        return -1
+    }
+    envp := os.os_environ().cast<*const u8>().cast_const()
+    if has_slash(file) {
+        return os.os_execve(file, argv, envp)
+    }
+    mut path_env := find_env_value(c"PATH=".as_ptr().cast<u8>())
+    if path_env.is_null() {
+        path_env = c"/usr/bin:/bin".as_ptr().cast<u8>()
+    }
+    flen := cstr_len_local(file)
+    mut cand: [u8; 1024] = [0; 1024]
+    mut pi: usize = 0
+    mut saw_eacces := false
+    while true {
+        mut seg_len: usize = 0
+        while true {
+            b := path_env.byte_add(pi.wrapping_add(seg_len)).read()
+            if b == 0 || b == b':' {
+                break
+            }
+            seg_len = seg_len.wrapping_add(1)
+        }
+        mut off: usize = 0
+        if seg_len == usize(0) {
+            cand[0] = b'.'
+            off = usize(1)
+        } else if seg_len.wrapping_add(flen).wrapping_add(usize(2)) <= usize(1024) {
+            copy_bytes_local(addr_of_mut(cand[0]), path_env.byte_add(pi), seg_len)
+            off = seg_len
+        }
+        if off > usize(0) && off.wrapping_add(flen).wrapping_add(usize(2)) <= usize(1024) {
+            if cand[i32(off.wrapping_sub(usize(1)))] != b'/' {
+                cand[i32(off)] = b'/'
+                off = off.wrapping_add(usize(1))
+            }
+            copy_bytes_local(addr_of_mut(cand[0]).byte_add(off), file, flen)
+            cand[i32(off.wrapping_add(flen))] = 0
+            _ := os.os_execve(addr_of(&cand[0]), argv, envp)
+            e := err.dlibc_get_errno()
+            if e == ty.EACCES {
+                saw_eacces = true
+            } else if e != ty.ENOENT && e != ty.ENOTDIR {
+                return -1
+            }
+        }
+        if path_env.byte_add(pi.wrapping_add(seg_len)).read() == 0 {
+            break
+        }
+        pi = pi.wrapping_add(seg_len).wrapping_add(usize(1))
+    }
+    err.dlibc_set_errno(if saw_eacces { ty.EACCES } else { ty.ENOENT })
+    -1
+}
+
+pub unsafe fn dlibc__exit(status: i32) {
+    os.os_exit(status)
+}
+
+pub unsafe fn dlibc_sleep(seconds: u32) -> u32 {
+    req := ty.Timespec { tv_sec: i64(seconds), tv_nsec: 0 }
+    mut rem := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+    if os.os_nanosleep(addr_of(&req), addr_of(&mut rem)) != 0 {
+        if err.dlibc_get_errno() == ty.EINTR {
+            return u32(rem.tv_sec)
+        }
+    }
+    u32(0)
+}
+
+pub unsafe fn dlibc_usleep(usec: u32) -> i32 {
+    u := i64(usec)
+    req := ty.Timespec { tv_sec: u / 1000000, tv_nsec: (u % 1000000).wrapping_mul(1000) }
+    mut rem := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+    os.os_nanosleep(addr_of(&req), addr_of(&mut rem))
+}
+
+pub unsafe fn dlibc_stat(path: *const u8, out: *mut ty.DlibcStat) -> i32 {
+    os.os_stat(path, out)
+}
+
+pub unsafe fn dlibc_fstat(fd: i32, out: *mut ty.DlibcStat) -> i32 {
+    os.os_fstat(fd, out)
+}
+
+pub unsafe fn dlibc_lstat(path: *const u8, out: *mut ty.DlibcStat) -> i32 {
+    os.os_lstat(path, out)
+}
+
+pub unsafe fn dlibc_poll(fds: *mut ty.Pollfd, nfds: usize, timeout_ms: i32) -> i32 {
+    os.os_poll(fds, nfds, timeout_ms)
+}
+
+pub unsafe fn dlibc_getrandom(buf: *mut u8, len: usize, flags: u32) -> isize {
+    os.os_getrandom(buf, len, flags)
+}
+
+pub unsafe fn dlibc_getentropy(buf: *mut u8, len: usize) -> i32 {
+    if len > usize(256) {
+        err.dlibc_set_errno(ty.EIO)
+        return -1
+    }
+    if buf.is_null() && len > usize(0) {
+        err.dlibc_set_errno(ty.EFAULT)
+        return -1
+    }
+    mut off: usize = 0
+    while off < len {
+        n := os.os_getrandom(buf.byte_add(off), len.wrapping_sub(off), u32(0))
+        if n <= isize(0) {
+            return -1
+        }
+        off = off.wrapping_add(n.cast_unsigned())
+    }
+    0
+}
+
+pub unsafe fn dlibc_pread(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize {
+    saved := os.os_lseek(fd, 0, ty.SEEK_CUR)
+    if saved < 0 {
+        return isize(-1)
+    }
+    if os.os_lseek(fd, offset, ty.SEEK_SET) < 0 {
+        return isize(-1)
+    }
+    rn := os.os_read(fd, buf, count)
+    saved_err := err.dlibc_get_errno()
+    _ := os.os_lseek(fd, saved, ty.SEEK_SET)
+    if rn < isize(0) {
+        err.dlibc_set_errno(saved_err)
+    }
+    rn
+}
+
+pub unsafe fn dlibc_pwrite(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize {
+    saved := os.os_lseek(fd, 0, ty.SEEK_CUR)
+    if saved < 0 {
+        return isize(-1)
+    }
+    if os.os_lseek(fd, offset, ty.SEEK_SET) < 0 {
+        return isize(-1)
+    }
+    wn := os.os_write(fd, buf, count)
+    saved_err := err.dlibc_get_errno()
+    _ := os.os_lseek(fd, saved, ty.SEEK_SET)
+    if wn < isize(0) {
+        err.dlibc_set_errno(saved_err)
+    }
+    wn
+}
+
+pub unsafe fn dlibc_opendir(path: *const u8) -> *mut u8 {
+    null_p := ffi.null_mut<u8>()
+    if path.is_null() {
+        err.dlibc_set_errno(ty.EFAULT)
+        return null_p
+    }
+    plen := cstr_len_local(path)
+    if plen >= usize(512) {
+        err.dlibc_set_errno(ty.ENAMETOOLONG)
+        return null_p
+    }
+    h := os.os_open_dir(path)
+    if h.is_null() {
+        return null_p
+    }
+    dir_lock_acquire()
+    mut i: i32 = 0
+    while i < DIR_SLOTS {
+        slot := addr_of_mut(DIR_TABLE[i])
+        if slot.in_use == 0 {
+            slot.in_use = 1
+            slot.handle = h
+            copy_bytes_local(addr_of_mut(slot.path[0]), path, plen.wrapping_add(usize(1)))
+            dir_lock_release()
+            return slot.cast<u8>()
+        }
+        i = i.wrapping_add(1)
+    }
+    dir_lock_release()
+    _ := os.os_close_dir(h)
+    err.dlibc_set_errno(ty.EMFILE)
+    null_p
+}
+
+pub unsafe fn dlibc_readdir(dirp: *mut u8) -> *mut ty.DlibcDirent {
+    if dirp.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return ffi.null_mut<ty.DlibcDirent>()
+    }
+    slot := dirp.cast<DlibcDirStream>()
+    if slot.in_use == 0 || slot.handle.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return ffi.null_mut<ty.DlibcDirent>()
+    }
+    rc := os.os_read_dir(slot.handle, addr_of_mut(slot.entry))
+    if rc == 1 {
+        return addr_of_mut(slot.entry)
+    }
+    ffi.null_mut<ty.DlibcDirent>()
+}
+
+pub unsafe fn dlibc_rewinddir(dirp: *mut u8) {
+    if dirp.is_null() {
+        return
+    }
+    slot := dirp.cast<DlibcDirStream>()
+    if slot.in_use == 0 {
+        return
+    }
+    if !slot.handle.is_null() {
+        _ := os.os_close_dir(slot.handle)
+    }
+    slot.handle = os.os_open_dir(addr_of(&slot.path[0]))
+}
+
+pub unsafe fn dlibc_closedir(dirp: *mut u8) -> i32 {
+    if dirp.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return -1
+    }
+    slot := dirp.cast<DlibcDirStream>()
+    if slot.in_use == 0 {
+        err.dlibc_set_errno(ty.EBADF)
+        return -1
+    }
+    h := slot.handle
+    slot.handle = ffi.null_mut<u8>()
+    dir_lock_acquire()
+    slot.in_use = 0
+    dir_lock_release()
+    if h.is_null() {
+        return 0
+    }
+    os.os_close_dir(h)
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_dirfd(dirp: *mut u8) -> i32 {
+    if dirp.is_null() {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    slot := dirp.cast<DlibcDirStream>()
+    if slot.in_use == 0 || slot.handle.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return -1
+    }
+    c_dirfd(slot.handle)
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_dirfd(dirp: *mut u8) -> i32 {
+    if dirp.is_null() {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    slot := dirp.cast<DlibcDirStream>()
+    if slot.in_use == 0 || slot.handle.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return -1
+    }
+    // LinuxDir starts with `fd: i32` at offset 0.
+    slot.handle.cast<i32>().read()
+}

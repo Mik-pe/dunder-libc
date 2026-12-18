@@ -1,0 +1,314 @@
+capability unsafe
+
+import std.ffi as ffi
+import ..src.types as ty
+import ..src.errno as err
+import ..src.time as tm
+import ..src.locale as loc
+import ..src.signal as sig
+import ..src.posix as px
+import ..src.regex as re
+
+unsafe fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    mut i: usize = 0
+    while true {
+        ca := a.byte_add(i).read()
+        cb := b.byte_add(i).read()
+        if ca != cb { return false }
+        if ca == 0 { return true }
+        i = i.wrapping_add(usize(1))
+    }
+    false
+}
+
+unsafe fn cstr_len(s: *const u8) -> usize {
+    mut i: usize = 0
+    while s.byte_add(i).read() != 0 {
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@test fn posix_time_calendar_and_fmt() {
+    unsafe {
+        mut t: i64 = 0
+        now := tm.dlibc_time(addr_of(&mut t))
+        assert(now > 1500000000 && t == now)
+        assert(tm.dlibc_clock() >= 0)
+        assert(tm.dlibc_difftime(100, 40) == 60.0)
+
+        mut ts := ffi.zeroed<ty.Timespec>()
+        assert(tm.dlibc_timespec_get(addr_of(&mut ts), tm.TIME_UTC) == tm.TIME_UTC)
+        assert(ts.tv_sec > 0)
+        assert(tm.dlibc_timespec_get(addr_of(&mut ts), 99) == 0)
+        assert(tm.dlibc_clock_getres(ty.CLOCK_MONOTONIC, addr_of(&mut ts)) == 0)
+
+        // Epoch 0: 1970-01-01 00:00:00 Thu
+        mut g := ffi.zeroed<ty.Tm>()
+        mut t0: i64 = 0
+        assert(!tm.dlibc_gmtime_r(addr_of(&t0), addr_of(&mut g)).is_null())
+        assert(g.tm_year == 70 && g.tm_mon == 0 && g.tm_mday == 1 && g.tm_wday == 4 && g.tm_yday == 0)
+
+        mut buf: [u8; 128] = [0; 128]
+        n := tm.dlibc_strftime(addr_of_mut(buf[0]), usize(128), c"%F %T %a %A %b %B %Z %z %j %u %w %V %G %s %%".as_ptr().cast<u8>(), addr_of(&g))
+        assert(n > usize(0))
+        assert(cstr_eq(addr_of(&buf[0]), c"1970-01-01 00:00:00 Thu Thursday Jan January UTC +0000 001 4 4 01 1970 0 %".as_ptr().cast<u8>()))
+
+        // Negative epoch: -1 => 1969-12-31 23:59:59 Wed
+        mut tm1: i64 = -1
+        _ := tm.dlibc_gmtime_r(addr_of(&tm1), addr_of(&mut g))
+        assert(g.tm_year == 69 && g.tm_mon == 11 && g.tm_mday == 31 && g.tm_hour == 23 && g.tm_min == 59 && g.tm_sec == 59 && g.tm_wday == 3)
+
+        // Leap century 2000-02-29 12:34:56 Tue (951827696)
+        mut leap2k: i64 = 951827696
+        _ := tm.dlibc_gmtime_r(addr_of(&leap2k), addr_of(&mut g))
+        assert(g.tm_year == 100 && g.tm_mon == 1 && g.tm_mday == 29 && g.tm_wday == 2 && g.tm_yday == 59)
+        assert(tm.dlibc_timegm(addr_of(&mut g)) == 951827696)
+
+        // Non-leap century 1900-03-01 (-2203891200) and 2100-03-01 (4107542400)
+        mut t1900: i64 = -2203891200
+        _ := tm.dlibc_gmtime_r(addr_of(&t1900), addr_of(&mut g))
+        assert(g.tm_year == 0 && g.tm_mon == 2 && g.tm_mday == 1)
+        mut t2100: i64 = 4107542400
+        _ := tm.dlibc_gmtime_r(addr_of(&t2100), addr_of(&mut g))
+        assert(g.tm_year == 200 && g.tm_mon == 2 && g.tm_mday == 1)
+
+        // ISO week boundary: 2021-01-01 is Fri -> 2020-W53
+        mut iso := ffi.zeroed<ty.Tm>()
+        iso.tm_year = 121
+        iso.tm_mon = 0
+        iso.tm_mday = 1
+        _ := tm.dlibc_timegm(addr_of(&mut iso))
+        _ := tm.dlibc_strftime(addr_of_mut(buf[0]), usize(128), c"%G-W%V-%u %p %P %I %e %R %D %n%t".as_ptr().cast<u8>(), addr_of(&iso))
+        assert(cstr_eq(addr_of(&buf[0]), c"2020-W53-5 AM am 12  1 00:00 01/01/21 \n\t".as_ptr().cast<u8>()))
+
+        // Normalization in timegm: 1970-01-01 00:00:75 => 00:01:15 (75)
+        mut norm := ffi.zeroed<ty.Tm>()
+        norm.tm_year = 70
+        norm.tm_mon = 0
+        norm.tm_mday = 1
+        norm.tm_sec = 75
+        assert(tm.dlibc_timegm(addr_of(&mut norm)) == 75)
+        assert(norm.tm_min == 1 && norm.tm_sec == 15)
+
+        // asctime_r & ctime_r
+        ap := tm.dlibc_asctime_r(addr_of(&g), addr_of_mut(buf[0]))
+        assert(!ap.is_null())
+        assert(cstr_len(ap.cast_const()) == usize(25))
+        assert(cstr_eq(ap.cast_const(), c"Mon Mar  1 00:00:00 2100\n".as_ptr().cast<u8>()))
+
+        // strptime round-trip
+        mut parsed := ffi.zeroed<ty.Tm>()
+        endp := tm.dlibc_strptime(c"2024-02-29 03:45 PM".as_ptr().cast<u8>(), c"%F %I:%M %p".as_ptr().cast<u8>(), addr_of(&mut parsed))
+        assert(!endp.is_null() && endp.read() == 0)
+        assert(parsed.tm_year == 124 && parsed.tm_mon == 1 && parsed.tm_mday == 29 && parsed.tm_hour == 15 && parsed.tm_min == 45)
+        assert(tm.dlibc_strptime(c"bad".as_ptr().cast<u8>(), c"%Y".as_ptr().cast<u8>(), addr_of(&mut parsed)).is_null())
+
+        // Localtime / mktime sanity
+        mut loc_tm := ffi.zeroed<ty.Tm>()
+        assert(!tm.dlibc_localtime_r(addr_of(&now), addr_of(&mut loc_tm)).is_null())
+        assert(tm.dlibc_mktime(addr_of(&mut loc_tm)) == now)
+    }
+}
+
+@test fn posix_locale_and_signal() {
+    unsafe {
+        assert(cstr_eq(loc.dlibc_setlocale(loc.LC_ALL, ffi.null_mut<u8>().cast_const()).cast_const(), c"C".as_ptr().cast<u8>()))
+        assert(cstr_eq(loc.dlibc_setlocale(loc.LC_NUMERIC, c"POSIX".as_ptr().cast<u8>()).cast_const(), c"C".as_ptr().cast<u8>()))
+        assert(cstr_eq(loc.dlibc_setlocale(loc.LC_CTYPE, c"C.UTF-8".as_ptr().cast<u8>()).cast_const(), c"C.UTF-8".as_ptr().cast<u8>()))
+        assert(loc.dlibc_setlocale(loc.LC_ALL, c"xx_UNKNOWN".as_ptr().cast<u8>()).is_null())
+        assert(loc.dlibc_setlocale(99, c"C".as_ptr().cast<u8>()).is_null())
+        lc := loc.dlibc_localeconv()
+        assert(!lc.is_null())
+        assert(cstr_eq(lc.decimal_point.cast_const(), c".".as_ptr().cast<u8>()))
+        assert(lc.int_frac_digits == 127)
+
+        mut ss: u64 = 0
+        assert(sig.dlibc_sigemptyset(addr_of(&mut ss)) == 0 && ss == u64(0))
+        assert(sig.dlibc_sigaddset(addr_of(&mut ss), ty.SIGUSR1) == 0)
+        assert(sig.dlibc_sigismember(addr_of(&ss), ty.SIGUSR1) == 1)
+        assert(sig.dlibc_sigismember(addr_of(&ss), ty.SIGTERM) == 0)
+        assert(sig.dlibc_sigdelset(addr_of(&mut ss), ty.SIGUSR1) == 0)
+        assert(sig.dlibc_sigismember(addr_of(&ss), ty.SIGUSR1) == 0)
+        assert(sig.dlibc_sigfillset(addr_of(&mut ss)) == 0 && ss == u64(0xffffffffffffffff))
+        assert(sig.dlibc_sigaddset(addr_of(&mut ss), 0) == -1)
+        assert(sig.dlibc_kill(px.dlibc_getpid(), 0) == 0)
+
+        mut blk: u64 = 0
+        mut old: u64 = 0
+        _ := sig.dlibc_sigemptyset(addr_of(&mut blk))
+        _ := sig.dlibc_sigaddset(addr_of(&mut blk), ty.SIGUSR1)
+        assert(sig.dlibc_sigprocmask(sig.SIG_BLOCK, addr_of(&blk), addr_of(&mut old)) == 0)
+        mut cur: u64 = 0
+        assert(sig.dlibc_sigprocmask(sig.SIG_SETMASK, addr_of(&old), addr_of(&mut cur)) == 0)
+        assert(sig.dlibc_sigismember(addr_of(&cur), ty.SIGUSR1) == 1)
+    }
+}
+
+@test fn posix_fs_io_and_dirs() {
+    unsafe {
+        dir_path := c"/tmp/dunder_libc_posix_test_dir".as_ptr().cast<u8>()
+        file_path := c"/tmp/dunder_libc_posix_test_dir/hello.txt".as_ptr().cast<u8>()
+        link_path := c"/tmp/dunder_libc_posix_test_dir/sym.txt".as_ptr().cast<u8>()
+        hard_path := c"/tmp/dunder_libc_posix_test_dir/hard.txt".as_ptr().cast<u8>()
+        ren_path := c"/tmp/dunder_libc_posix_test_dir/moved.txt".as_ptr().cast<u8>()
+
+        _ := px.dlibc_unlink(sym_path_unused(link_path))
+        _ := px.dlibc_unlink(hard_path)
+        _ := px.dlibc_unlink(ren_path)
+        _ := px.dlibc_unlink(file_path)
+        _ := px.dlibc_rmdir(dir_path)
+
+        assert(px.dlibc_mkdir(dir_path, u32(0x1ed)) == 0) // 0755
+        fd := px.dlibc_open3(file_path, ty.O_CREAT.bit_or(ty.O_RDWR).bit_or(ty.O_TRUNC), u32(0x1a4)) // 0644
+        assert(fd >= 0)
+        assert(px.dlibc_write(fd, c"hello world".as_ptr().cast<u8>(), usize(11)) == isize(11))
+        assert(px.dlibc_fsync(fd) == 0)
+
+        mut pbuf: [u8; 16] = [0; 16]
+        assert(px.dlibc_pread(fd, addr_of_mut(pbuf[0]), usize(5), 6) == isize(5))
+        assert(pbuf[0] == b'w' && pbuf[4] == b'd')
+        assert(px.dlibc_lseek(fd, 0, ty.SEEK_CUR) == 11)
+        assert(px.dlibc_pwrite(fd, c"DUNDER".as_ptr().cast<u8>(), usize(5), 0) == isize(5))
+        assert(px.dlibc_lseek(fd, 0, ty.SEEK_CUR) == 11)
+        assert(px.dlibc_lseek(fd, 0, ty.SEEK_SET) == 0)
+        assert(px.dlibc_read(fd, addr_of_mut(pbuf[0]), usize(11)) == isize(11))
+        assert(pbuf[0] == b'D' && pbuf[6] == b'w')
+        assert(px.dlibc_ftruncate(fd, 5) == 0)
+        mut st := ffi.zeroed<ty.DlibcStat>()
+        assert(px.dlibc_fstat(fd, addr_of(&mut st)) == 0 && st.st_size == 5)
+        assert(px.dlibc_close(fd) == 0)
+
+        assert(px.dlibc_access(file_path, ty.F_OK.bit_or(ty.R_OK)) == 0)
+        assert(px.dlibc_symlink(file_path, link_path) == 0)
+        assert(px.dlibc_lstat(link_path, addr_of(&mut st)) == 0 && st.st_mode.bit_and(ty.S_IFMT) == ty.S_IFLNK)
+        assert(px.dlibc_stat(link_path, addr_of(&mut st)) == 0 && st.st_mode.bit_and(ty.S_IFMT) == ty.S_IFREG)
+        mut rlnk: [u8; 256] = [0; 256]
+        rl := px.dlibc_readlink(link_path, addr_of_mut(rlnk[0]), usize(255))
+        assert(rl > isize(0))
+        rlnk[i32(rl)] = 0
+        assert(cstr_eq(addr_of(&rlnk[0]), file_path))
+
+        assert(px.dlibc_link(file_path, hard_path) == 0)
+        assert(px.dlibc_rename(hard_path, ren_path) == 0)
+
+        // opendir / readdir / rewinddir / dirfd / closedir
+        dp := px.dlibc_opendir(dir_path)
+        assert(!dp.is_null())
+        assert(px.dlibc_dirfd(dp) >= 0)
+        mut count1: i32 = 0
+        while !px.dlibc_readdir(dp).is_null() {
+            count1 = count1.wrapping_add(1)
+        }
+        assert(count1 >= 5) // ., .., hello.txt, sym.txt, moved.txt
+        px.dlibc_rewinddir(dp)
+        mut count2: i32 = 0
+        while !px.dlibc_readdir(dp).is_null() {
+            count2 = count2.wrapping_add(1)
+        }
+        assert(count2 == count1)
+        assert(px.dlibc_closedir(dp) == 0)
+
+        // dup / dup2 / pipe / poll
+        mut fds: [i32; 2] = [0; 2]
+        assert(px.dlibc_pipe(addr_of_mut(fds[0])) == 0)
+        assert(px.dlibc_write(fds[1], c"x".as_ptr().cast<u8>(), usize(1)) == isize(1))
+        mut pfd := ty.Pollfd { fd: fds[0], events: ty.POLLIN, revents: 0 }
+        assert(px.dlibc_poll(addr_of_mut(pfd), usize(1), 100) == 1)
+        assert(pfd.revents.bit_and(ty.POLLIN) != 0)
+        d2 := px.dlibc_dup(fds[0])
+        assert(d2 >= 0)
+        assert(px.dlibc_close(d2) == 0)
+        assert(px.dlibc_close(fds[0]) == 0)
+        assert(px.dlibc_close(fds[1]) == 0)
+
+        // getentropy / getcwd / sleep / ids
+        mut ent: [u8; 32] = [0; 32]
+        assert(px.dlibc_getentropy(addr_of_mut(ent[0]), usize(32)) == 0)
+        assert(px.dlibc_getentropy(addr_of_mut(ent[0]), usize(257)) == -1 && err.dlibc_get_errno() == ty.EIO)
+        mut cwd: [u8; 512] = [0; 512]
+        assert(!px.dlibc_getcwd(addr_of_mut(cwd[0]), usize(512)).is_null())
+        assert(px.dlibc_getpid() > 0 && px.dlibc_getppid() > 0)
+        assert(px.dlibc_usleep(u32(1000)) == 0)
+
+        // cleanup
+        assert(px.dlibc_unlink(link_path) == 0)
+        assert(px.dlibc_unlink(ren_path) == 0)
+        assert(px.dlibc_unlink(file_path) == 0)
+        assert(px.dlibc_rmdir(dir_path) == 0)
+    }
+}
+
+unsafe fn sym_path_unused(p: *const u8) -> *const u8 {
+    p
+}
+
+@test fn posix_fnmatch_regex_glob() {
+    unsafe {
+        // fnmatch
+        assert(re.dlibc_fnmatch(c"*.ddr".as_ptr().cast<u8>(), c"regex.ddr".as_ptr().cast<u8>(), 0) == 0)
+        assert(re.dlibc_fnmatch(c"*.ddr".as_ptr().cast<u8>(), c"regex.c".as_ptr().cast<u8>(), 0) == re.FNM_NOMATCH)
+        assert(re.dlibc_fnmatch(c"a/*/c".as_ptr().cast<u8>(), c"a/b/c".as_ptr().cast<u8>(), re.FNM_PATHNAME) == 0)
+        assert(re.dlibc_fnmatch(c"a/*/c".as_ptr().cast<u8>(), c"a/b/x/c".as_ptr().cast<u8>(), re.FNM_PATHNAME) == re.FNM_NOMATCH)
+        assert(re.dlibc_fnmatch(c"*".as_ptr().cast<u8>(), c".hidden".as_ptr().cast<u8>(), re.FNM_PERIOD) == re.FNM_NOMATCH)
+        assert(re.dlibc_fnmatch(c".*".as_ptr().cast<u8>(), c".hidden".as_ptr().cast<u8>(), re.FNM_PERIOD) == 0)
+        assert(re.dlibc_fnmatch(c"FOO_[a-z]".as_ptr().cast<u8>(), c"foo_Z".as_ptr().cast<u8>(), re.FNM_CASEFOLD) == 0)
+        assert(re.dlibc_fnmatch(c"[!0-9]".as_ptr().cast<u8>(), c"a".as_ptr().cast<u8>(), 0) == 0)
+        assert(re.dlibc_fnmatch(c"[!0-9]".as_ptr().cast<u8>(), c"5".as_ptr().cast<u8>(), 0) == re.FNM_NOMATCH)
+        assert(re.dlibc_fnmatch(c"a*a*a*b".as_ptr().cast<u8>(), c"aaaaaaaaaaaaaaaaaaaaaa".as_ptr().cast<u8>(), 0) == re.FNM_NOMATCH)
+
+        // ERE with groups, captures, alternation, {m,n}, classes, \d
+        mut rx := ffi.zeroed<re.DlibcRegexT>()
+        assert(re.dlibc_regcomp(addr_of_mut(rx), c"([[:alpha:]]+)-(\\d{2,4})|(foo|bar)".as_ptr().cast<u8>(), re.REG_EXTENDED) == 0)
+        assert(rx.re_nsub == usize(3))
+        mut pm: [re.DlibcRegmatchT; 4] = [re.DlibcRegmatchT { rm_so: 0, rm_eo: 0 }; 4]
+        assert(re.dlibc_regexec(addr_of(&rx), c"xx item-123 yy".as_ptr().cast<u8>(), usize(4), addr_of_mut(pm[0]), 0) == 0)
+        assert(pm[0].rm_so == isize(3) && pm[0].rm_eo == isize(11))
+        assert(pm[1].rm_so == isize(3) && pm[1].rm_eo == isize(7))
+        assert(pm[2].rm_so == isize(8) && pm[2].rm_eo == isize(11))
+        assert(re.dlibc_regexec(addr_of(&rx), c"say bar!".as_ptr().cast<u8>(), usize(4), addr_of_mut(pm[0]), 0) == 0)
+        assert(pm[3].rm_so == isize(4) && pm[3].rm_eo == isize(7))
+        assert(re.dlibc_regexec(addr_of(&rx), c"nope-1".as_ptr().cast<u8>(), usize(4), addr_of_mut(pm[0]), 0) == re.REG_NOMATCH)
+        re.dlibc_regfree(addr_of_mut(rx))
+
+        // ICASE & NEWLINE & NOTBOL/NOTEOL
+        assert(re.dlibc_regcomp(addr_of_mut(rx), c"^hello$".as_ptr().cast<u8>(), re.REG_EXTENDED.bit_or(re.REG_ICASE).bit_or(re.REG_NEWLINE)) == 0)
+        assert(re.dlibc_regexec(addr_of(&rx), c"one\nHELLO\ntwo".as_ptr().cast<u8>(), usize(1), addr_of_mut(pm[0]), 0) == 0)
+        assert(pm[0].rm_so == isize(4) && pm[0].rm_eo == isize(9))
+        assert(re.dlibc_regexec(addr_of(&rx), c"HELLO".as_ptr().cast<u8>(), usize(1), addr_of_mut(pm[0]), re.REG_NOTBOL) == re.REG_NOMATCH)
+        assert(re.dlibc_regexec(addr_of(&rx), c"HELLO".as_ptr().cast<u8>(), usize(1), addr_of_mut(pm[0]), re.REG_NOTEOL) == re.REG_NOMATCH)
+        re.dlibc_regfree(addr_of_mut(rx))
+
+        // BRE syntax
+        assert(re.dlibc_regcomp(addr_of_mut(rx), c"\\(ab\\)\\{2\\}c\\?".as_ptr().cast<u8>(), 0) == 0)
+        assert(re.dlibc_regexec(addr_of(&rx), c"zzabab".as_ptr().cast<u8>(), usize(2), addr_of_mut(pm[0]), 0) == 0)
+        assert(pm[0].rm_so == isize(2) && pm[0].rm_eo == isize(6))
+        assert(pm[1].rm_so == isize(4) && pm[1].rm_eo == isize(6))
+        re.dlibc_regfree(addr_of_mut(rx))
+
+        // Linear-time (ReDoS-proof) check
+        assert(re.dlibc_regcomp(addr_of_mut(rx), c"(a+)+b".as_ptr().cast<u8>(), re.REG_EXTENDED) == 0)
+        assert(re.dlibc_regexec(addr_of(&rx), c"aaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_ptr().cast<u8>(), usize(0), ffi.null_mut<re.DlibcRegmatchT>(), 0) == re.REG_NOMATCH)
+        re.dlibc_regfree(addr_of_mut(rx))
+
+        // Invalid pattern + regerror
+        rc := re.dlibc_regcomp(addr_of_mut(rx), c"[unclosed".as_ptr().cast<u8>(), re.REG_EXTENDED)
+        assert(rc == re.REG_EBRACK)
+        mut eb: [u8; 64] = [0; 64]
+        assert(re.dlibc_regerror(rc, addr_of(&rx), addr_of_mut(eb[0]), usize(64)) > usize(1))
+
+        // glob
+        mut gl := ffi.zeroed<re.DlibcGlobT>()
+        assert(re.dlibc_glob(c"src/*.ddr".as_ptr().cast<u8>(), 0, ffi.null_mut<u8>().cast_const(), addr_of_mut(gl)) == 0)
+        assert(gl.gl_pathc >= usize(3))
+        assert(!gl.gl_pathv.add(usize(0)).read().is_null())
+        assert(gl.gl_pathv.add(gl.gl_pathc).read().is_null())
+        re.dlibc_globfree(addr_of_mut(gl))
+
+        assert(re.dlibc_glob(c"/no_such_dir_xyz/*.zzz".as_ptr().cast<u8>(), 0, ffi.null_mut<u8>().cast_const(), addr_of_mut(gl)) == re.GLOB_NOMATCH)
+        assert(re.dlibc_glob(c"/no_such_dir_xyz/*.zzz".as_ptr().cast<u8>(), re.GLOB_NOCHECK, ffi.null_mut<u8>().cast_const(), addr_of_mut(gl)) == 0)
+        assert(gl.gl_pathc == usize(1))
+        assert(cstr_eq(gl.gl_pathv.add(usize(0)).read().cast_const(), c"/no_such_dir_xyz/*.zzz".as_ptr().cast<u8>()))
+        re.dlibc_globfree(addr_of_mut(gl))
+    }
+}

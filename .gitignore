@@ -1,0 +1,11 @@
+target/
+build/
+.dunder-cache/
+*.o
+*.a
+*.dylib
+*.so
+*.dSYM/
+a.out
+*.out
+.DS_Store

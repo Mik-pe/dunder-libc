@@ -1,0 +1,457 @@
+capability unsafe
+
+import std.ffi as ffi
+import sys
+import .alloc as alloc
+import .errno as err
+import .types as ty
+
+// POSIX <search.h>: lfind, lsearch, insque, remque, hcreate/hdestroy/hsearch,
+// tsearch/tfind/tdelete/twalk. Zero Dunder heap allocation.
+
+pub type DlibcSearchCmpFn = extern "C" fn(a: *const u8, b: *const u8) -> i32
+pub type DlibcTwalkActionFn = extern "C" fn(nodep: *const u8, which: i32, depth: i32)
+
+// POSIX VISIT enum values
+pub const DLIBC_PREORDER: i32 = 0
+pub const DLIBC_POSTORDER: i32 = 1
+pub const DLIBC_ENDORDER: i32 = 2
+pub const DLIBC_LEAF: i32 = 3
+
+// POSIX ACTION enum values for hsearch
+pub const DLIBC_FIND: i32 = 0
+pub const DLIBC_ENTER: i32 = 1
+
+@repr(C)
+pub struct DlibcEntry {
+    key: *mut u8,
+    data: *mut u8,
+}
+
+@repr(C)
+struct QElem {
+    q_forw: *mut QElem,
+    q_back: *mut QElem,
+}
+
+@repr(C)
+struct HSlot {
+    entry: DlibcEntry,
+    hash: u64,
+    used: u32,
+    pad: u32,
+}
+
+@repr(C)
+struct TNode {
+    key: *const u8,
+    left: *mut TNode,
+    right: *mut TNode,
+}
+
+static mut HTABLE_SLOTS: *mut HSlot = ffi.null_mut<HSlot>()
+static mut HTABLE_CAP: usize = 0
+static mut HTABLE_LEN: usize = 0
+
+unsafe fn local_memcpy(dst: *mut u8, src: *const u8, n: usize) {
+    if n == usize(0) || dst.addr() == src.addr() {
+        return
+    }
+    sys.memory_copy(ptr(dst.addr()), ptr(src.addr()), n)
+}
+
+@no_alloc
+unsafe fn local_streq(a: *const u8, b: *const u8) -> bool {
+    if a.addr() == b.addr() {
+        return true
+    }
+    if a.is_null() || b.is_null() {
+        return false
+    }
+    mut i: usize = 0
+    while true {
+        ca := a.byte_add(i).read()
+        cb := b.byte_add(i).read()
+        if ca != cb {
+            return false
+        }
+        if ca == u8(0) {
+            return true
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    false
+}
+
+@no_alloc
+unsafe fn fnv1a_cstr(s: *const u8) -> u64 {
+    mut h: u64 = 14695981039346656037
+    if s.is_null() {
+        return h
+    }
+    mut i: usize = 0
+    while true {
+        c := s.byte_add(i).read()
+        if c == u8(0) {
+            break
+        }
+        h = h.bit_xor(u64(c))
+        h = h.wrapping_mul(u64(1099511628211))
+        i = i.wrapping_add(usize(1))
+    }
+    h
+}
+
+@no_alloc
+fn next_pow2_usize(x_in: usize) -> usize {
+    mut p: usize = 8
+    while p < x_in && p < usize(0x4000000000000000) {
+        p = p.shl(1)
+    }
+    p
+}
+
+// ============================================================================
+// Linear search: lfind / lsearch
+// ============================================================================
+
+@export("dlibc_lfind")
+pub extern "C" fn dlibc_lfind(key: *const u8, base: *const u8, nelp: *mut usize, width: usize, compar: Option<DlibcSearchCmpFn>) -> *mut u8 {
+    if key.is_null() || base.is_null() || nelp.is_null() || width == usize(0) {
+        return ffi.null_mut<u8>()
+    }
+    cmp_fn := match compar {
+        .Some(f) => f,
+        .None => return ffi.null_mut<u8>(),
+    }
+    unsafe {
+        n := nelp.read()
+        mut i: usize = 0
+        while i < n {
+            elem := base.byte_add(i.wrapping_mul(width))
+            if cmp_fn(key, elem) == 0 {
+                return elem.cast_mut()
+            }
+            i = i.wrapping_add(usize(1))
+        }
+        ffi.null_mut<u8>()
+    }
+}
+
+@export("dlibc_lsearch")
+pub extern "C" fn dlibc_lsearch(key: *const u8, base: *mut u8, nelp: *mut usize, width: usize, compar: Option<DlibcSearchCmpFn>) -> *mut u8 {
+    if key.is_null() || base.is_null() || nelp.is_null() || width == usize(0) {
+        return ffi.null_mut<u8>()
+    }
+    unsafe {
+        found := dlibc_lfind(key, base.cast_const(), nelp, width, compar)
+        if !found.is_null() {
+            return found
+        }
+        n := nelp.read()
+        slot := base.byte_add(n.wrapping_mul(width))
+        local_memcpy(slot, key, width)
+        nelp.write(n.wrapping_add(usize(1)))
+        slot
+    }
+}
+
+// ============================================================================
+// Doubly-linked queue: insque / remque
+// ============================================================================
+
+@export("dlibc_insque")
+pub extern "C" fn dlibc_insque(elem_raw: *mut u8, prev_raw: *mut u8) {
+    if elem_raw.is_null() {
+        return
+    }
+    unsafe {
+        elem := elem_raw.cast<QElem>()
+        if prev_raw.is_null() {
+            elem.write(QElem { q_forw: ffi.null_mut<QElem>(), q_back: ffi.null_mut<QElem>() })
+            return
+        }
+        prev := prev_raw.cast<QElem>()
+        mut pv := prev.read()
+        next := pv.q_forw
+        elem.write(QElem { q_forw: next, q_back: prev })
+        pv.q_forw = elem
+        prev.write(pv)
+        if !next.is_null() {
+            mut nv := next.read()
+            nv.q_back = elem
+            next.write(nv)
+        }
+    }
+}
+
+@export("dlibc_remque")
+pub extern "C" fn dlibc_remque(elem_raw: *mut u8) {
+    if elem_raw.is_null() {
+        return
+    }
+    unsafe {
+        elem := elem_raw.cast<QElem>()
+        ev := elem.read()
+        if !ev.q_back.is_null() {
+            mut pv := ev.q_back.read()
+            pv.q_forw = ev.q_forw
+            ev.q_back.write(pv)
+        }
+        if !ev.q_forw.is_null() {
+            mut nv := ev.q_forw.read()
+            nv.q_back = ev.q_back
+            ev.q_forw.write(nv)
+        }
+    }
+}
+
+// ============================================================================
+// Open-addressing hash table: hcreate / hdestroy / hsearch
+// ============================================================================
+
+@export("dlibc_hcreate")
+pub extern "C" fn dlibc_hcreate(nel: usize) -> i32 {
+    unsafe {
+        if !HTABLE_SLOTS.is_null() {
+            dlibc_hdestroy()
+        }
+        // Keep load factor <= ~0.75 by sizing to next_pow2(max(nel * 2, 16)).
+        want := if nel > usize(0x2000000000000000) {
+            err.dlibc_set_errno(ty.ENOMEM)
+            return 0
+        } else {
+            mut w := nel.wrapping_mul(usize(2))
+            if w < usize(16) {
+                w = usize(16)
+            }
+            next_pow2_usize(w)
+        }
+        raw := alloc.dlibc_calloc(want, size_of(HSlot))
+        if raw.is_null() {
+            err.dlibc_set_errno(ty.ENOMEM)
+            return 0
+        }
+        HTABLE_SLOTS = raw.cast<HSlot>()
+        HTABLE_CAP = want
+        HTABLE_LEN = usize(0)
+        1
+    }
+}
+
+@export("dlibc_hdestroy")
+pub extern "C" fn dlibc_hdestroy() {
+    unsafe {
+        if !HTABLE_SLOTS.is_null() {
+            alloc.dlibc_free(HTABLE_SLOTS.cast<u8>())
+            HTABLE_SLOTS = ffi.null_mut<HSlot>()
+            HTABLE_CAP = usize(0)
+            HTABLE_LEN = usize(0)
+        }
+    }
+}
+
+@export("dlibc_hsearch")
+pub extern "C" fn dlibc_hsearch(item: DlibcEntry, action: i32) -> *mut DlibcEntry {
+    unsafe {
+        if HTABLE_SLOTS.is_null() || HTABLE_CAP == usize(0) || item.key.is_null() {
+            return ffi.null_mut<DlibcEntry>()
+        }
+        h := fnv1a_cstr(item.key.cast_const())
+        mask := HTABLE_CAP.wrapping_sub(usize(1))
+        start := usize(h).bit_and(mask)
+        mut step: usize = 0
+        while step < HTABLE_CAP {
+            idx := start.wrapping_add(step).bit_and(mask)
+            slot_p := HTABLE_SLOTS.add(idx)
+            slot := slot_p.read()
+            if slot.used == u32(0) {
+                if action == DLIBC_ENTER {
+                    if HTABLE_LEN >= HTABLE_CAP {
+                        err.dlibc_set_errno(ty.ENOMEM)
+                        return ffi.null_mut<DlibcEntry>()
+                    }
+                    slot_p.write(HSlot {
+                        entry: item,
+                        hash: h,
+                        used: u32(1),
+                        pad: u32(0),
+                    })
+                    HTABLE_LEN = HTABLE_LEN.wrapping_add(usize(1))
+                    return slot_p.cast<DlibcEntry>()
+                }
+                err.dlibc_set_errno(ty.ESRCH)
+                return ffi.null_mut<DlibcEntry>()
+            }
+            if slot.hash == h && local_streq(slot.entry.key.cast_const(), item.key.cast_const()) {
+                return slot_p.cast<DlibcEntry>()
+            }
+            step = step.wrapping_add(usize(1))
+        }
+        if action == DLIBC_ENTER {
+            err.dlibc_set_errno(ty.ENOMEM)
+        } else {
+            err.dlibc_set_errno(ty.ESRCH)
+        }
+        ffi.null_mut<DlibcEntry>()
+    }
+}
+
+// ============================================================================
+// Binary search tree: tsearch / tfind / tdelete / twalk
+// Note: POSIX returns a pointer to the TNode (whose first field IS `key`!).
+// ============================================================================
+
+@export("dlibc_tsearch")
+pub extern "C" fn dlibc_tsearch(key: *const u8, rootp_raw: *mut *mut u8, compar: Option<DlibcSearchCmpFn>) -> *mut u8 {
+    if rootp_raw.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    cmp_fn := match compar {
+        .Some(f) => f,
+        .None => return ffi.null_mut<u8>(),
+    }
+    unsafe {
+        mut slot := rootp_raw.cast<*mut TNode>()
+        while true {
+            cur := slot.read()
+            if cur.is_null() {
+                node_raw := alloc.dlibc_malloc(size_of(TNode))
+                if node_raw.is_null() {
+                    return ffi.null_mut<u8>()
+                }
+                node := node_raw.cast<TNode>()
+                node.write(TNode {
+                    key: key,
+                    left: ffi.null_mut<TNode>(),
+                    right: ffi.null_mut<TNode>(),
+                })
+                slot.write(node)
+                return node_raw
+            }
+            cv := cur.read()
+            c := cmp_fn(key, cv.key)
+            if c == 0 {
+                return cur.cast<u8>()
+            }
+            if c < 0 {
+                slot = cur.byte_add(offset_of(TNode, left)).cast<*mut TNode>()
+            } else {
+                slot = cur.byte_add(offset_of(TNode, right)).cast<*mut TNode>()
+            }
+        }
+        ffi.null_mut<u8>()
+    }
+}
+
+@export("dlibc_tfind")
+pub extern "C" fn dlibc_tfind(key: *const u8, rootp_raw: *const *mut u8, compar: Option<DlibcSearchCmpFn>) -> *mut u8 {
+    if rootp_raw.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    cmp_fn := match compar {
+        .Some(f) => f,
+        .None => return ffi.null_mut<u8>(),
+    }
+    unsafe {
+        mut cur := rootp_raw.read().cast<TNode>()
+        while !cur.is_null() {
+            cv := cur.read()
+            c := cmp_fn(key, cv.key)
+            if c == 0 {
+                return cur.cast<u8>()
+            }
+            cur = if c < 0 { cv.left } else { cv.right }
+        }
+        ffi.null_mut<u8>()
+    }
+}
+
+@export("dlibc_tdelete")
+pub extern "C" fn dlibc_tdelete(key: *const u8, rootp_raw: *mut *mut u8, compar: Option<DlibcSearchCmpFn>) -> *mut u8 {
+    if rootp_raw.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    cmp_fn := match compar {
+        .Some(f) => f,
+        .None => return ffi.null_mut<u8>(),
+    }
+    unsafe {
+        mut parent := ffi.null_mut<TNode>()
+        mut slot := rootp_raw.cast<*mut TNode>()
+        while true {
+            cur := slot.read()
+            if cur.is_null() {
+                return ffi.null_mut<u8>()
+            }
+            cv := cur.read()
+            c := cmp_fn(key, cv.key)
+            if c == 0 {
+                if cv.left.is_null() {
+                    slot.write(cv.right)
+                } else if cv.right.is_null() {
+                    slot.write(cv.left)
+                } else {
+                    // Replace deleted node's key with in-order successor (min of right subtree).
+                    mut succ_slot := cur.byte_add(offset_of(TNode, right)).cast<*mut TNode>()
+                    mut succ := cv.right
+                    while !succ.read().left.is_null() {
+                        succ_slot = succ.byte_add(offset_of(TNode, left)).cast<*mut TNode>()
+                        succ = succ.read().left
+                    }
+                    sv := succ.read()
+                    mut updated := cv
+                    updated.key = sv.key
+                    cur.write(updated)
+                    succ_slot.write(sv.right)
+                    alloc.dlibc_free(succ.cast<u8>())
+                    return if parent.is_null() { cur.cast<u8>() } else { parent.cast<u8>() }
+                }
+                alloc.dlibc_free(cur.cast<u8>())
+                // POSIX returns pointer to parent (or non-null dummy if deleting root leaves empty tree).
+                return if parent.is_null() { rootp_raw.cast<u8>() } else { parent.cast<u8>() }
+            }
+            parent = cur
+            if c < 0 {
+                slot = cur.byte_add(offset_of(TNode, left)).cast<*mut TNode>()
+            } else {
+                slot = cur.byte_add(offset_of(TNode, right)).cast<*mut TNode>()
+            }
+        }
+        ffi.null_mut<u8>()
+    }
+}
+
+unsafe fn twalk_rec(node: *const TNode, action: DlibcTwalkActionFn, depth: i32) {
+    if node.is_null() {
+        return
+    }
+    nv := node.read()
+    if nv.left.is_null() && nv.right.is_null() {
+        action(node.cast<u8>(), DLIBC_LEAF, depth)
+        return
+    }
+    action(node.cast<u8>(), DLIBC_PREORDER, depth)
+    if !nv.left.is_null() {
+        twalk_rec(nv.left.cast_const(), action, depth.wrapping_add(1))
+    }
+    action(node.cast<u8>(), DLIBC_POSTORDER, depth)
+    if !nv.right.is_null() {
+        twalk_rec(nv.right.cast_const(), action, depth.wrapping_add(1))
+    }
+    action(node.cast<u8>(), DLIBC_ENDORDER, depth)
+}
+
+@export("dlibc_twalk")
+pub extern "C" fn dlibc_twalk(root_raw: *const u8, action: Option<DlibcTwalkActionFn>) {
+    if root_raw.is_null() {
+        return
+    }
+    act := match action {
+        .Some(f) => f,
+        .None => return,
+    }
+    unsafe {
+        twalk_rec(root_raw.cast<TNode>(), act, 0)
+    }
+}

@@ -1,0 +1,1383 @@
+capability unsafe
+
+// Pure @no_alloc wide-character, UTF-8 multibyte, <wctype.h>, and wcsto*
+// implementations (<wchar.h>, <wctype.h>, <uchar.h>).
+// Assumes LP64 signed 32-bit wchar_t (i32), UTF-16 char16_t (u16), UTF-32 char32_t (u32).
+
+import .ctype as ctype
+import .string as dstr
+
+const WEOF: i32 = -1
+const EOF: i32 = -1
+const SIZE_ERR: usize = 0xFFFFFFFFFFFFFFFF
+const SIZE_INCOMPLETE: usize = 0xFFFFFFFFFFFFFFFE
+const SIZE_SURROGATE: usize = 0xFFFFFFFFFFFFFFFD
+
+const I64_MAX_U64: u64 = 0x7FFFFFFFFFFFFFFF
+const I64_MIN_MAG_U64: u64 = 0x8000000000000000
+const I64_MIN_VAL: i64 = -9223372036854775808
+const I64_MAX_VAL: i64 = 9223372036854775807
+const U64_MAX_VAL: u64 = 0xFFFFFFFFFFFFFFFF
+
+// State encoding inside DlibcMbstate:
+// - Initial state: count == 0 && partial == 0
+// - Pending UTF-8 continuation bytes:
+//     bits 0..=7  of count = remaining continuation bytes (1..=3)
+//     bits 16..=23 of count = minimum valid next byte (0x80, 0x90, or 0xA0)
+//     bits 24..=31 of count = maximum valid next byte (0x8F, 0x9F, or 0xBF)
+//     partial               = accumulated code point bits so far
+// - Pending UTF-16 surrogate (for mbrtoc16 / c16rtomb):
+//     count == 0x100
+//     partial == surrogate code unit (0xDC00..=0xDFFF for mbrtoc16, 0xD800..=0xDBFF for c16rtomb)
+const STATE_SURROGATE: u32 = 0x100
+
+@repr(C)
+pub struct DlibcMbstate {
+    count: u32,
+    partial: u32,
+}
+
+// Module-level fallback states when callers pass ps == NULL.
+static mut MBRTOWC_COUNT: u32 = 0
+static mut MBRTOWC_PARTIAL: u32 = 0
+static mut MBRLEN_COUNT: u32 = 0
+static mut MBRLEN_PARTIAL: u32 = 0
+static mut WCRTOMB_COUNT: u32 = 0
+static mut WCRTOMB_PARTIAL: u32 = 0
+static mut MBSRTOWCS_COUNT: u32 = 0
+static mut MBSRTOWCS_PARTIAL: u32 = 0
+static mut WCSRTOWCS_COUNT: u32 = 0
+static mut WCSRTOWCS_PARTIAL: u32 = 0
+static mut MBRTOC16_COUNT: u32 = 0
+static mut MBRTOC16_PARTIAL: u32 = 0
+static mut C16RTOMB_COUNT: u32 = 0
+static mut C16RTOMB_PARTIAL: u32 = 0
+static mut MBRTOC32_COUNT: u32 = 0
+static mut MBRTOC32_PARTIAL: u32 = 0
+static mut C32RTOMB_COUNT: u32 = 0
+static mut C32RTOMB_PARTIAL: u32 = 0
+
+@no_alloc
+@inline(always)
+unsafe fn null_mut_i32() -> *mut i32 {
+    __ffi_from_addr(usize(0))
+}
+
+@no_alloc
+@inline(always)
+unsafe fn null_const_u8() -> *const u8 {
+    __ffi_from_addr(usize(0))
+}
+
+@no_alloc
+@inline(always)
+unsafe fn null_const_i32() -> *const i32 {
+    __ffi_from_addr(usize(0))
+}
+
+@no_alloc
+@inline(always)
+fn pack_utf8_state(rem: u32, lo: u32, hi: u32) -> u32 {
+    rem.bit_or(lo.shl(16)).bit_or(hi.shl(24))
+}
+
+@no_alloc
+@inline(always)
+fn is_valid_scalar(cp: u32) -> bool {
+    if cp > 0x10FFFF { return false }
+    if cp >= 0xD800 && cp <= 0xDFFF { return false }
+    true
+}
+
+// =============================================================================
+// Multibyte / UTF-8 conversion functions
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_mbsinit(ps: *const DlibcMbstate) -> i32 {
+    if ps.is_null() { return 1 }
+    if ps.count == 0 && ps.partial == 0 { 1 } else { 0 }
+}
+
+@no_alloc
+pub fn dlibc_btowc(c: i32) -> i32 {
+    if c >= 0 && c <= 0x7F { c } else { WEOF }
+}
+
+@no_alloc
+pub fn dlibc_wctob(wc: i32) -> i32 {
+    if wc >= 0 && wc <= 0x7F { wc } else { EOF }
+}
+
+@no_alloc
+unsafe fn mbrtowc_step(pwc: *mut i32, s: *const u8, n: usize, state_count: &mut u32, state_partial: &mut u32) -> usize {
+    if s.is_null() {
+        // Equivalent to mbrtowc(NULL, "", 1, ps).
+        if * state_count != 0 {
+            * state_count = 0
+            * state_partial = 0
+            return SIZE_ERR
+        }
+        * state_partial = 0
+        return 0
+    }
+    if n == usize(0) {
+        return SIZE_INCOMPLETE
+    }
+
+    mut count := * state_count
+    mut partial := * state_partial
+    mut i: usize = 0
+
+    if count == STATE_SURROGATE {
+        // Unexpected surrogate state passed to mbrtowc; reset and report error.
+        * state_count = 0
+        * state_partial = 0
+        return SIZE_ERR
+    }
+
+    if count == 0 {
+        b0 := u32(s.read())
+        if b0 < 0x80 {
+            if !pwc.is_null() { pwc.write(i32(b0)) }
+            return if b0 == 0 { usize(0) } else { usize(1) }
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            count = pack_utf8_state(1, 0x80, 0xBF)
+            partial = b0.bit_and(0x1F)
+            i = usize(1)
+        } else if b0 == 0xE0 {
+            count = pack_utf8_state(2, 0xA0, 0xBF)
+            partial = 0
+            i = usize(1)
+        } else if (b0 >= 0xE1 && b0 <= 0xEC) || b0 == 0xEE || b0 == 0xEF {
+            count = pack_utf8_state(2, 0x80, 0xBF)
+            partial = b0.bit_and(0x0F)
+            i = usize(1)
+        } else if b0 == 0xED {
+            count = pack_utf8_state(2, 0x80, 0x9F)
+            partial = 0x0D
+            i = usize(1)
+        } else if b0 == 0xF0 {
+            count = pack_utf8_state(3, 0x90, 0xBF)
+            partial = 0
+            i = usize(1)
+        } else if b0 >= 0xF1 && b0 <= 0xF3 {
+            count = pack_utf8_state(3, 0x80, 0xBF)
+            partial = b0.bit_and(0x07)
+            i = usize(1)
+        } else if b0 == 0xF4 {
+            count = pack_utf8_state(3, 0x80, 0x8F)
+            partial = 4
+            i = usize(1)
+        } else {
+            // Invalid lead byte: 0x80..=0xC1 (continuation or overlong 2-byte) or 0xF5..=0xFF.
+            * state_count = 0
+            * state_partial = 0
+            return SIZE_ERR
+        }
+    }
+
+    mut rem := count.bit_and(0xFF)
+    mut lo := count.shr(16).bit_and(0xFF)
+    mut hi := count.shr(24).bit_and(0xFF)
+
+    while rem > 0 {
+        if i >= n {
+            * state_count = pack_utf8_state(rem, lo, hi)
+            * state_partial = partial
+            return SIZE_INCOMPLETE
+        }
+        b := u32(s.add(i).read())
+        if b < lo || b > hi {
+            * state_count = 0
+            * state_partial = 0
+            return SIZE_ERR
+        }
+        partial = partial.shl(6).bit_or(b.bit_and(0x3F))
+        lo = 0x80
+        hi = 0xBF
+        rem = rem.wrapping_sub(1)
+        i = i.wrapping_add(usize(1))
+    }
+
+    * state_count = 0
+    * state_partial = 0
+    if !pwc.is_null() { pwc.write(partial.cast_signed()) }
+    if partial == 0 { usize(0) } else { i }
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbrtowc(pwc: *mut i32, s: *const u8, n: usize, ps: *mut DlibcMbstate) -> usize {
+    if !ps.is_null() {
+        mut c := ps.count
+        mut p := ps.partial
+        ret := mbrtowc_step(pwc, s, n, &mut c, &mut p)
+        ps.count = c
+        ps.partial = p
+        return ret
+    }
+    mut c := MBRTOWC_COUNT
+    mut p := MBRTOWC_PARTIAL
+    ret := mbrtowc_step(pwc, s, n, &mut c, &mut p)
+    MBRTOWC_COUNT = c
+    MBRTOWC_PARTIAL = p
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbrlen(s: *const u8, n: usize, ps: *mut DlibcMbstate) -> usize {
+    if !ps.is_null() {
+        return dlibc_mbrtowc(null_mut_i32(), s, n, ps)
+    }
+    mut c := MBRLEN_COUNT
+    mut p := MBRLEN_PARTIAL
+    ret := mbrtowc_step(null_mut_i32(), s, n, &mut c, &mut p)
+    MBRLEN_COUNT = c
+    MBRLEN_PARTIAL = p
+    ret
+}
+
+@no_alloc
+unsafe fn encode_utf8(s: *mut u8, wc: i32) -> usize {
+    if wc < 0 { return SIZE_ERR }
+    cp := wc.cast_unsigned()
+    if !is_valid_scalar(cp) { return SIZE_ERR }
+    if cp < 0x80 {
+        s.write(u8(cp))
+        return usize(1)
+    } else if cp < 0x800 {
+        s.write(u8(u32(0xC0).bit_or(cp.shr(6))))
+        s.add(usize(1)).write(u8(u32(0x80).bit_or(cp.bit_and(0x3F))))
+        return usize(2)
+    } else if cp < 0x10000 {
+        s.write(u8(u32(0xE0).bit_or(cp.shr(12))))
+        s.add(usize(1)).write(u8(u32(0x80).bit_or(cp.shr(6).bit_and(0x3F))))
+        s.add(usize(2)).write(u8(u32(0x80).bit_or(cp.bit_and(0x3F))))
+        return usize(3)
+    } else {
+        s.write(u8(u32(0xF0).bit_or(cp.shr(18))))
+        s.add(usize(1)).write(u8(u32(0x80).bit_or(cp.shr(12).bit_and(0x3F))))
+        s.add(usize(2)).write(u8(u32(0x80).bit_or(cp.shr(6).bit_and(0x3F))))
+        s.add(usize(3)).write(u8(u32(0x80).bit_or(cp.bit_and(0x3F))))
+        return usize(4)
+    }
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcrtomb(s: *mut u8, wc: i32, ps: *mut DlibcMbstate) -> usize {
+    if s.is_null() {
+        if !ps.is_null() {
+            ps.count = 0
+            ps.partial = 0
+        } else {
+            WCRTOMB_COUNT = 0
+            WCRTOMB_PARTIAL = 0
+        }
+        return usize(1)
+    }
+    ret := encode_utf8(s, wc)
+    if !ps.is_null() {
+        ps.count = 0
+        ps.partial = 0
+    } else {
+        WCRTOMB_COUNT = 0
+        WCRTOMB_PARTIAL = 0
+    }
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_mblen(s: *const u8, n: usize) -> i32 {
+    if s.is_null() { return 0 }
+    mut c: u32 = 0
+    mut p: u32 = 0
+    ret := mbrtowc_step(null_mut_i32(), s, n, &mut c, &mut p)
+    if ret == SIZE_ERR || ret == SIZE_INCOMPLETE { return -1 }
+    i32(ret)
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbtowc(pwc: *mut i32, s: *const u8, n: usize) -> i32 {
+    if s.is_null() { return 0 }
+    mut c: u32 = 0
+    mut p: u32 = 0
+    ret := mbrtowc_step(pwc, s, n, &mut c, &mut p)
+    if ret == SIZE_ERR || ret == SIZE_INCOMPLETE { return -1 }
+    i32(ret)
+}
+
+@no_alloc
+pub unsafe fn dlibc_wctomb(s: *mut u8, wc: i32) -> i32 {
+    if s.is_null() { return 0 }
+    ret := encode_utf8(s, wc)
+    if ret == SIZE_ERR { return -1 }
+    i32(ret)
+}
+
+@no_alloc
+unsafe fn mbsnrtowcs_impl(dst: *mut i32, src: *mut *const u8, nms: usize, len: usize, state_count: &mut u32, state_partial: &mut u32) -> usize {
+    mut s := src.read()
+    mut rem := nms
+    mut count: usize = 0
+    mut wc: i32 = 0
+
+    while rem > usize(0) && (dst.is_null() || count < len) {
+        // Save state in case we hit SIZE_ERR or incomplete at end of nms.
+        saved_c := * state_count
+        saved_p := * state_partial
+        ret := mbrtowc_step(addr_of(&mut wc), s, rem, state_count, state_partial)
+        if ret == SIZE_ERR {
+            * state_count = saved_c
+            * state_partial = saved_p
+            if !dst.is_null() { src.write(s) }
+            return SIZE_ERR
+        }
+        if ret == SIZE_INCOMPLETE {
+            // Consumed all remaining `rem` bytes into partial state.
+            s = s.add(rem)
+            rem = usize(0)
+            break
+        }
+        if ret == usize(0) {
+            if !dst.is_null() {
+                dst.add(count).write(0)
+                src.write(null_const_u8())
+            }
+            return count
+        }
+        if !dst.is_null() {
+            dst.add(count).write(wc)
+        }
+        s = s.add(ret)
+        rem = rem.wrapping_sub(ret)
+        count = count.wrapping_add(usize(1))
+    }
+
+    if !dst.is_null() {
+        src.write(s)
+    }
+    count
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbsnrtowcs(dst: *mut i32, src: *mut *const u8, nms: usize, len: usize, ps: *mut DlibcMbstate) -> usize {
+    if !ps.is_null() {
+        mut c := ps.count
+        mut p := ps.partial
+        ret := mbsnrtowcs_impl(dst, src, nms, len, &mut c, &mut p)
+        ps.count = c
+        ps.partial = p
+        return ret
+    }
+    mut c := MBSRTOWCS_COUNT
+    mut p := MBSRTOWCS_PARTIAL
+    ret := mbsnrtowcs_impl(dst, src, nms, len, &mut c, &mut p)
+    MBSRTOWCS_COUNT = c
+    MBSRTOWCS_PARTIAL = p
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbsrtowcs(dst: *mut i32, src: *mut *const u8, len: usize, ps: *mut DlibcMbstate) -> usize {
+    // Use bounded scan per character so we never pass a huge nms that risks wrap.
+    mut s := src.read()
+    mut c: u32 = if !ps.is_null() { ps.count } else { MBSRTOWCS_COUNT }
+    mut p: u32 = if !ps.is_null() { ps.partial } else { MBSRTOWCS_PARTIAL }
+    mut count: usize = 0
+    mut wc: i32 = 0
+
+    while dst.is_null() || count < len {
+        ret := mbrtowc_step(addr_of(&mut wc), s, usize(4), &mut c, &mut p)
+        if ret == SIZE_ERR || ret == SIZE_INCOMPLETE {
+            if !ps.is_null() {
+                ps.count = c
+                ps.partial = p
+            } else {
+                MBSRTOWCS_COUNT = c
+                MBSRTOWCS_PARTIAL = p
+            }
+            if !dst.is_null() { src.write(s) }
+            return SIZE_ERR
+        }
+        if ret == usize(0) {
+            if !dst.is_null() {
+                dst.add(count).write(0)
+                src.write(null_const_u8())
+            }
+            if !ps.is_null() {
+                ps.count = 0
+                ps.partial = 0
+            } else {
+                MBSRTOWCS_COUNT = 0
+                MBSRTOWCS_PARTIAL = 0
+            }
+            return count
+        }
+        if !dst.is_null() { dst.add(count).write(wc) }
+        s = s.add(ret)
+        count = count.wrapping_add(usize(1))
+    }
+
+    if !dst.is_null() { src.write(s) }
+    if !ps.is_null() {
+        ps.count = c
+        ps.partial = p
+    } else {
+        MBSRTOWCS_COUNT = c
+        MBSRTOWCS_PARTIAL = p
+    }
+    count
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbstowcs(dst: *mut i32, src: *const u8, len: usize) -> usize {
+    mut s := src
+    mut st := DlibcMbstate { count: 0, partial: 0 }
+    dlibc_mbsrtowcs(dst, addr_of(&mut s), len, addr_of(&mut st))
+}
+
+@no_alloc
+unsafe fn wcsnrtombs_impl(dst: *mut u8, src: *mut *const i32, nwc: usize, len: usize, limit_nwc: bool) -> usize {
+    mut s := src.read()
+    mut written: usize = 0
+    mut consumed: usize = 0
+    mut tmp: [u8; 4] = [0, 0, 0, 0]
+
+    while !limit_nwc || consumed < nwc {
+        wc := s.read()
+        nbytes := encode_utf8(addr_of(&mut tmp[0]), wc)
+        if nbytes == SIZE_ERR {
+            if !dst.is_null() { src.write(s) }
+            return SIZE_ERR
+        }
+        if wc == 0 {
+            if !dst.is_null() {
+                if written < len {
+                    dst.add(written).write(0)
+                    src.write(null_const_i32())
+                } else {
+                    src.write(s)
+                }
+            }
+            return written
+        }
+        if !dst.is_null() {
+            if written.wrapping_add(nbytes) > len {
+                src.write(s)
+                return written
+            }
+            mut k: usize = 0
+            while k < nbytes {
+                dst.add(written.wrapping_add(k)).write(tmp[k])
+                k = k.wrapping_add(usize(1))
+            }
+        }
+        written = written.wrapping_add(nbytes)
+        s = s.add(usize(1))
+        consumed = consumed.wrapping_add(usize(1))
+    }
+
+    if !dst.is_null() { src.write(s) }
+    written
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsnrtombs(dst: *mut u8, src: *mut *const i32, nwc: usize, len: usize, ps: *mut DlibcMbstate) -> usize {
+    ret := wcsnrtombs_impl(dst, src, nwc, len, true)
+    if ret != SIZE_ERR {
+        if !ps.is_null() {
+            ps.count = 0
+            ps.partial = 0
+        } else {
+            WCSRTOWCS_COUNT = 0
+            WCSRTOWCS_PARTIAL = 0
+        }
+    }
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsrtombs(dst: *mut u8, src: *mut *const i32, len: usize, ps: *mut DlibcMbstate) -> usize {
+    ret := wcsnrtombs_impl(dst, src, usize(0), len, false)
+    if ret != SIZE_ERR {
+        if !ps.is_null() {
+            ps.count = 0
+            ps.partial = 0
+        } else {
+            WCSRTOWCS_COUNT = 0
+            WCSRTOWCS_PARTIAL = 0
+        }
+    }
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcstombs(dst: *mut u8, src: *const i32, len: usize) -> usize {
+    mut s := src
+    mut st := DlibcMbstate { count: 0, partial: 0 }
+    dlibc_wcsrtombs(dst, addr_of(&mut s), len, addr_of(&mut st))
+}
+
+@no_alloc
+unsafe fn mbrtoc16_step(pc16: *mut u16, s: *const u8, n: usize, state_count: &mut u32, state_partial: &mut u32) -> usize {
+    if s.is_null() {
+        if * state_count != 0 {
+            * state_count = 0
+            * state_partial = 0
+            return SIZE_ERR
+        }
+        * state_partial = 0
+        return 0
+    }
+    if * state_count == STATE_SURROGATE {
+        lo := u16((* state_partial).bit_and(0xFFFF))
+        * state_count = 0
+        * state_partial = 0
+        if !pc16.is_null() { pc16.write(lo) }
+        return SIZE_SURROGATE
+    }
+    mut wc: i32 = 0
+    ret := mbrtowc_step(addr_of(&mut wc), s, n, state_count, state_partial)
+    if ret == SIZE_ERR || ret == SIZE_INCOMPLETE {
+        return ret
+    }
+    if ret == usize(0) {
+        if !pc16.is_null() { pc16.write(0) }
+        return usize(0)
+    }
+    cp := wc.cast_unsigned()
+    if cp <= 0xFFFF {
+        if !pc16.is_null() { pc16.write(u16(cp)) }
+        return ret
+    }
+    u := cp.wrapping_sub(0x10000)
+    hi := u16(u32(0xD800).wrapping_add(u.shr(10)))
+    lo := u32(0xDC00).wrapping_add(u.bit_and(0x3FF))
+    if !pc16.is_null() { pc16.write(hi) }
+    * state_count = STATE_SURROGATE
+    * state_partial = lo
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbrtoc16(pc16: *mut u16, s: *const u8, n: usize, ps: *mut DlibcMbstate) -> usize {
+    if !ps.is_null() {
+        mut c := ps.count
+        mut p := ps.partial
+        ret := mbrtoc16_step(pc16, s, n, &mut c, &mut p)
+        ps.count = c
+        ps.partial = p
+        return ret
+    }
+    mut c := MBRTOC16_COUNT
+    mut p := MBRTOC16_PARTIAL
+    ret := mbrtoc16_step(pc16, s, n, &mut c, &mut p)
+    MBRTOC16_COUNT = c
+    MBRTOC16_PARTIAL = p
+    ret
+}
+
+@no_alloc
+unsafe fn c16rtomb_step(s: *mut u8, c16: u16, state_count: &mut u32, state_partial: &mut u32) -> usize {
+    if s.is_null() {
+        * state_count = 0
+        * state_partial = 0
+        return usize(1)
+    }
+    u := u32(c16)
+    if * state_count == STATE_SURROGATE {
+        hi := * state_partial
+        * state_count = 0
+        * state_partial = 0
+        if u < 0xDC00 || u > 0xDFFF {
+            return SIZE_ERR
+        }
+        cp := u32(0x10000).wrapping_add(hi.wrapping_sub(0xD800).shl(10)).wrapping_add(u.wrapping_sub(0xDC00))
+        return encode_utf8(s, cp.cast_signed())
+    }
+    if u >= 0xD800 && u <= 0xDBFF {
+        * state_count = STATE_SURROGATE
+        * state_partial = u
+        return usize(0)
+    }
+    if u >= 0xDC00 && u <= 0xDFFF {
+        return SIZE_ERR
+    }
+    encode_utf8(s, u.cast_signed())
+}
+
+@no_alloc
+pub unsafe fn dlibc_c16rtomb(s: *mut u8, c16: u16, ps: *mut DlibcMbstate) -> usize {
+    if !ps.is_null() {
+        mut c := ps.count
+        mut p := ps.partial
+        ret := c16rtomb_step(s, c16, &mut c, &mut p)
+        ps.count = c
+        ps.partial = p
+        return ret
+    }
+    mut c := C16RTOMB_COUNT
+    mut p := C16RTOMB_PARTIAL
+    ret := c16rtomb_step(s, c16, &mut c, &mut p)
+    C16RTOMB_COUNT = c
+    C16RTOMB_PARTIAL = p
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_mbrtoc32(pc32: *mut u32, s: *const u8, n: usize, ps: *mut DlibcMbstate) -> usize {
+    mut wc: i32 = 0
+    mut ret: usize = 0
+    if !ps.is_null() {
+        mut c := ps.count
+        mut p := ps.partial
+        ret = mbrtowc_step(addr_of(&mut wc), s, n, &mut c, &mut p)
+        ps.count = c
+        ps.partial = p
+    } else {
+        mut c := MBRTOC32_COUNT
+        mut p := MBRTOC32_PARTIAL
+        ret = mbrtowc_step(addr_of(&mut wc), s, n, &mut c, &mut p)
+        MBRTOC32_COUNT = c
+        MBRTOC32_PARTIAL = p
+    }
+    if ret != SIZE_ERR && ret != SIZE_INCOMPLETE && !pc32.is_null() && !s.is_null() {
+        pc32.write(wc.cast_unsigned())
+    }
+    ret
+}
+
+@no_alloc
+pub unsafe fn dlibc_c32rtomb(s: *mut u8, c32: u32, ps: *mut DlibcMbstate) -> usize {
+    if !ps.is_null() {
+        ps.count = 0
+        ps.partial = 0
+    } else {
+        C32RTOMB_COUNT = 0
+        C32RTOMB_PARTIAL = 0
+    }
+    if s.is_null() { return usize(1) }
+    if !is_valid_scalar(c32) { return SIZE_ERR }
+    encode_utf8(s, c32.cast_signed())
+}
+
+// =============================================================================
+// Wide memory operations
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_wmemcpy(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 {
+    if n == usize(0) || dst.addr() == src.addr() { return dst }
+    _ := dstr.dlibc_memcpy(dst.cast<u8>(), src.cast<u8>(), n.wrapping_mul(usize(4)))
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wmemmove(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 {
+    if n == usize(0) || dst.addr() == src.addr() { return dst }
+    _ := dstr.dlibc_memmove(dst.cast<u8>(), src.cast<u8>(), n.wrapping_mul(usize(4)))
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wmemset(dst: *mut i32, wc: i32, n: usize) -> *mut i32 {
+    mut i: usize = 0
+    while i < n {
+        dst.add(i).write(wc)
+        i = i.wrapping_add(usize(1))
+    }
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wmemcmp(s1: *const i32, s2: *const i32, n: usize) -> i32 {
+    mut i: usize = 0
+    while i < n {
+        a := s1.add(i).read()
+        b := s2.add(i).read()
+        if a != b {
+            return if a < b { -1 } else { 1 }
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_wmemchr(s: *const i32, wc: i32, n: usize) -> *mut i32 {
+    mut i: usize = 0
+    while i < n {
+        if s.add(i).read() == wc {
+            return s.add(i).cast_mut()
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    null_mut_i32()
+}
+
+// =============================================================================
+// Wide string operations
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_wcslen(s: *const i32) -> usize {
+    mut i: usize = 0
+    while s.add(i).read() != 0 {
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsnlen(s: *const i32, maxlen: usize) -> usize {
+    mut i: usize = 0
+    while i < maxlen && s.add(i).read() != 0 {
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcpcpy(dst: *mut i32, src: *const i32) -> *mut i32 {
+    mut i: usize = 0
+    while true {
+        wc := src.add(i).read()
+        dst.add(i).write(wc)
+        if wc == 0 { return dst.add(i) }
+        i = i.wrapping_add(usize(1))
+    }
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcpncpy(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 {
+    mut i: usize = 0
+    while i < n {
+        wc := src.add(i).read()
+        dst.add(i).write(wc)
+        if wc == 0 {
+            end := dst.add(i)
+            i = i.wrapping_add(usize(1))
+            if i < n {
+                _ := dlibc_wmemset(dst.add(i), 0, n.wrapping_sub(i))
+            }
+            return end
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    dst.add(n)
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcscpy(dst: *mut i32, src: *const i32) -> *mut i32 {
+    _ := dlibc_wcpcpy(dst, src)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsncpy(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 {
+    _ := dlibc_wcpncpy(dst, src, n)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcscat(dst: *mut i32, src: *const i32) -> *mut i32 {
+    dlen := dlibc_wcslen(dst.cast_const())
+    _ := dlibc_wcpcpy(dst.add(dlen), src)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsncat(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 {
+    dlen := dlibc_wcslen(dst.cast_const())
+    mut i: usize = 0
+    while i < n {
+        wc := src.add(i).read()
+        if wc == 0 { break }
+        dst.add(dlen.wrapping_add(i)).write(wc)
+        i = i.wrapping_add(usize(1))
+    }
+    dst.add(dlen.wrapping_add(i)).write(0)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcscmp(s1: *const i32, s2: *const i32) -> i32 {
+    mut i: usize = 0
+    while true {
+        a := s1.add(i).read()
+        b := s2.add(i).read()
+        if a != b || a == 0 {
+            if a == b { return 0 }
+            return if a < b { -1 } else { 1 }
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsncmp(s1: *const i32, s2: *const i32, n: usize) -> i32 {
+    mut i: usize = 0
+    while i < n {
+        a := s1.add(i).read()
+        b := s2.add(i).read()
+        if a != b || a == 0 {
+            if a == b { return 0 }
+            return if a < b { -1 } else { 1 }
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcscoll(s1: *const i32, s2: *const i32) -> i32 {
+    dlibc_wcscmp(s1, s2)
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsxfrm(dst: *mut i32, src: *const i32, n: usize) -> usize {
+    slen := dlibc_wcslen(src)
+    if n > slen {
+        _ := dlibc_wmemcpy(dst, src, slen.wrapping_add(usize(1)))
+    }
+    slen
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcschr(s: *const i32, wc: i32) -> *mut i32 {
+    mut i: usize = 0
+    while true {
+        ch := s.add(i).read()
+        if ch == wc { return s.add(i).cast_mut() }
+        if ch == 0 { return null_mut_i32() }
+        i = i.wrapping_add(usize(1))
+    }
+    null_mut_i32()
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsrchr(s: *const i32, wc: i32) -> *mut i32 {
+    mut last := null_mut_i32()
+    mut i: usize = 0
+    while true {
+        ch := s.add(i).read()
+        if ch == wc { last = s.add(i).cast_mut() }
+        if ch == 0 { return last }
+        i = i.wrapping_add(usize(1))
+    }
+    last
+}
+
+@no_alloc
+unsafe fn wcs_max_suffix(needle: *const i32, nlen: usize, rev: bool) -> (usize, usize) {
+    mut ms := usize(0).wrapping_sub(usize(1))
+    mut j: usize = 0
+    mut k: usize = 1
+    mut p: usize = 1
+    while j.wrapping_add(k) < nlen {
+        a := needle.add(j.wrapping_add(k)).read()
+        b := needle.add(ms.wrapping_add(k)).read()
+        if (!rev && a < b) || (rev && a > b) {
+            j = j.wrapping_add(k)
+            k = usize(1)
+            p = j.wrapping_sub(ms)
+        } else if a == b {
+            if k != p {
+                k = k.wrapping_add(usize(1))
+            } else {
+                j = j.wrapping_add(p)
+                k = usize(1)
+            }
+        } else {
+            ms = j
+            j = ms.wrapping_add(usize(1))
+            k = usize(1)
+            p = usize(1)
+        }
+    }
+    (ms, p)
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsstr(haystack: *const i32, needle: *const i32) -> *mut i32 {
+    nlen := dlibc_wcslen(needle)
+    if nlen == usize(0) { return haystack.cast_mut() }
+    if nlen == usize(1) { return dlibc_wcschr(haystack, needle.read()) }
+    hlen := dlibc_wcslen(haystack)
+    if nlen > hlen { return null_mut_i32() }
+
+    (ms1, p1) := wcs_max_suffix(needle, nlen, false)
+    (ms2, p2) := wcs_max_suffix(needle, nlen, true)
+    mut l: usize = 0
+    mut p: usize = 0
+    if ms1.wrapping_add(usize(1)) > ms2.wrapping_add(usize(1)) {
+        l = ms1.wrapping_add(usize(1))
+        p = p1
+    } else {
+        l = ms2.wrapping_add(usize(1))
+        p = p2
+    }
+
+    max_pos := hlen.wrapping_sub(nlen)
+    if dlibc_wmemcmp(needle, needle.add(p), l) == 0 {
+        mut pos: usize = 0
+        mut mem: usize = 0
+        while pos <= max_pos {
+            mut i := if l > mem { l } else { mem }
+            while i < nlen && needle.add(i).read() == haystack.add(pos.wrapping_add(i)).read() {
+                i = i.wrapping_add(usize(1))
+            }
+            if i < nlen {
+                pos = pos.wrapping_add(i.wrapping_sub(l).wrapping_add(usize(1)))
+                mem = usize(0)
+            } else {
+                mut j := l
+                while j > mem && needle.add(j.wrapping_sub(usize(1))).read() == haystack.add(pos.wrapping_add(j.wrapping_sub(usize(1)))).read() {
+                    j = j.wrapping_sub(usize(1))
+                }
+                if j <= mem {
+                    return haystack.add(pos).cast_mut()
+                }
+                pos = pos.wrapping_add(p)
+                mem = nlen.wrapping_sub(p)
+            }
+        }
+        return null_mut_i32()
+    }
+
+    mut period := if l > nlen.wrapping_sub(l) { l } else { nlen.wrapping_sub(l) }
+    period = period.wrapping_add(usize(1))
+    mut pos: usize = 0
+    while pos <= max_pos {
+        mut i := l
+        while i < nlen && needle.add(i).read() == haystack.add(pos.wrapping_add(i)).read() {
+            i = i.wrapping_add(usize(1))
+        }
+        if i < nlen {
+            pos = pos.wrapping_add(i.wrapping_sub(l).wrapping_add(usize(1)))
+        } else {
+            mut j := l
+            while j > usize(0) && needle.add(j.wrapping_sub(usize(1))).read() == haystack.add(pos.wrapping_add(j.wrapping_sub(usize(1)))).read() {
+                j = j.wrapping_sub(usize(1))
+            }
+            if j == usize(0) {
+                return haystack.add(pos).cast_mut()
+            }
+            pos = pos.wrapping_add(period)
+        }
+    }
+    null_mut_i32()
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcsspn(s: *const i32, accept: *const i32) -> usize {
+    mut i: usize = 0
+    while true {
+        wc := s.add(i).read()
+        if wc == 0 || dlibc_wcschr(accept, wc).is_null() { break }
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcscspn(s: *const i32, reject: *const i32) -> usize {
+    mut i: usize = 0
+    while true {
+        wc := s.add(i).read()
+        if wc == 0 || !dlibc_wcschr(reject, wc).is_null() { break }
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcspbrk(s: *const i32, accept: *const i32) -> *mut i32 {
+    off := dlibc_wcscspn(s, accept)
+    p := s.add(off)
+    if p.read() == 0 { null_mut_i32() } else { p.cast_mut() }
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcstok(wcs: *mut i32, delim: *const i32, saveptr: *mut *mut i32) -> *mut i32 {
+    mut s := wcs
+    if s.is_null() {
+        if saveptr.is_null() { return null_mut_i32() }
+        s = saveptr.read()
+        if s.is_null() { return null_mut_i32() }
+    }
+    skip := dlibc_wcsspn(s.cast_const(), delim)
+    s = s.add(skip)
+    if s.read() == 0 {
+        if !saveptr.is_null() { saveptr.write(null_mut_i32()) }
+        return null_mut_i32()
+    }
+    tok := s
+    span := dlibc_wcscspn(tok.cast_const(), delim)
+    end := tok.add(span)
+    if end.read() == 0 {
+        if !saveptr.is_null() { saveptr.write(null_mut_i32()) }
+    } else {
+        end.write(0)
+        if !saveptr.is_null() { saveptr.write(end.add(usize(1))) }
+    }
+    tok
+}
+
+// =============================================================================
+// <wctype.h> classification and case mapping (ASCII + Latin-1 + common Unicode)
+// =============================================================================
+
+@no_alloc
+pub fn dlibc_iswupper(wc: i32) -> i32 {
+    if wc >= 0 && wc < 128 { return ctype.dlibc_isupper(wc) }
+    // Latin-1 Supplement uppercase
+    if (wc >= 0x00C0 && wc <= 0x00D6) || (wc >= 0x00D8 && wc <= 0x00DE) { return 1 }
+    // Latin Extended-A (mostly even = upper, odd = lower)
+    if wc >= 0x0100 && wc <= 0x0136 && wc.bit_and(1) == 0 { return 1 }
+    if wc >= 0x0139 && wc <= 0x0147 && wc.bit_and(1) == 1 { return 1 }
+    if wc >= 0x014A && wc <= 0x0178 && wc.bit_and(1) == 0 { return 1 }
+    if wc >= 0x0179 && wc <= 0x017D && wc.bit_and(1) == 1 { return 1 }
+    // Greek uppercase
+    if (wc >= 0x0391 && wc <= 0x03A1) || (wc >= 0x03A3 && wc <= 0x03AB) { return 1 }
+    // Cyrillic uppercase
+    if (wc >= 0x0400 && wc <= 0x042F) { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswlower(wc: i32) -> i32 {
+    if wc >= 0 && wc < 128 { return ctype.dlibc_islower(wc) }
+    // Latin-1 Supplement lowercase (including sharp s U+00DF and y diaeresis U+00FF)
+    if (wc >= 0x00DF && wc <= 0x00F6) || (wc >= 0x00F8 && wc <= 0x00FF) { return 1 }
+    // Latin Extended-A
+    if wc >= 0x0101 && wc <= 0x0137 && wc.bit_and(1) == 1 { return 1 }
+    if wc == 0x0138 { return 1 }
+    if wc >= 0x013A && wc <= 0x0148 && wc.bit_and(1) == 0 { return 1 }
+    if wc == 0x0149 { return 1 }
+    if wc >= 0x014B && wc <= 0x0177 && wc.bit_and(1) == 1 { return 1 }
+    if wc >= 0x017A && wc <= 0x017E && wc.bit_and(1) == 0 { return 1 }
+    if wc == 0x017F { return 1 }
+    // Greek lowercase
+    if wc >= 0x03B1 && wc <= 0x03CB { return 1 }
+    // Cyrillic lowercase
+    if wc >= 0x0430 && wc <= 0x045F { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswalpha(wc: i32) -> i32 {
+    if dlibc_iswupper(wc) != 0 || dlibc_iswlower(wc) != 0 { return 1 }
+    if wc == 0x00AA || wc == 0x00B5 || wc == 0x00BA { return 1 }
+    // Common letter blocks: Latin Extended-B, Greek, Cyrillic, Armenian, Hebrew, Arabic, CJK Unified
+    if wc >= 0x0180 && wc <= 0x024F { return 1 }
+    if wc >= 0x0370 && wc <= 0x0373 { return 1 }
+    if wc >= 0x0376 && wc <= 0x0377 { return 1 }
+    if wc >= 0x037B && wc <= 0x037D { return 1 }
+    if wc >= 0x0386 && wc <= 0x0386 { return 1 }
+    if wc >= 0x0388 && wc <= 0x038A { return 1 }
+    if wc >= 0x038C && wc <= 0x038C { return 1 }
+    if wc >= 0x038E && wc <= 0x0390 { return 1 }
+    if wc >= 0x03CC && wc <= 0x03CE { return 1 }
+    if wc >= 0x0460 && wc <= 0x0481 { return 1 }
+    if wc >= 0x0531 && wc <= 0x0556 { return 1 }
+    if wc >= 0x0561 && wc <= 0x0587 { return 1 }
+    if wc >= 0x05D0 && wc <= 0x05EA { return 1 }
+    if wc >= 0x0620 && wc <= 0x064A { return 1 }
+    if wc >= 0x3041 && wc <= 0x3096 { return 1 }
+    if wc >= 0x30A1 && wc <= 0x30FA { return 1 }
+    if wc >= 0x4E00 && wc <= 0x9FFF { return 1 }
+    if wc >= 0xAC00 && wc <= 0xD7A3 { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswdigit(wc: i32) -> i32 {
+    if wc >= 48 && wc <= 57 { 1 } else { 0 }
+}
+
+@no_alloc
+pub fn dlibc_iswxdigit(wc: i32) -> i32 {
+    ctype.dlibc_isxdigit(wc)
+}
+
+@no_alloc
+pub fn dlibc_iswalnum(wc: i32) -> i32 {
+    if dlibc_iswdigit(wc) != 0 || dlibc_iswalpha(wc) != 0 { 1 } else { 0 }
+}
+
+@no_alloc
+pub fn dlibc_iswspace(wc: i32) -> i32 {
+    if wc >= 0 && wc < 128 { return ctype.dlibc_isspace(wc) }
+    if wc == 0x00A0 || wc == 0x1680 { return 1 }
+    if wc >= 0x2000 && wc <= 0x200A { return 1 }
+    if wc == 0x2028 || wc == 0x2029 || wc == 0x202F || wc == 0x205F || wc == 0x3000 { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswblank(wc: i32) -> i32 {
+    if wc == 0x0009 || wc == 0x0020 || wc == 0x1680 { return 1 }
+    if wc >= 0x2000 && wc <= 0x2006 { return 1 }
+    if wc >= 0x2008 && wc <= 0x200A { return 1 }
+    if wc == 0x205F || wc == 0x3000 { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswcntrl(wc: i32) -> i32 {
+    if (wc >= 0x0000 && wc <= 0x001F) || (wc >= 0x007F && wc <= 0x009F) { return 1 }
+    if wc == 0x2028 || wc == 0x2029 { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswprint(wc: i32) -> i32 {
+    if wc < 0 || wc > 0x10FFFF { return 0 }
+    if dlibc_iswcntrl(wc) != 0 { return 0 }
+    if wc >= 0xD800 && wc <= 0xDFFF { return 0 }
+    if wc >= 0xFDD0 && wc <= 0xFDEF { return 0 }
+    if wc.bit_and(0xFFFF) >= 0xFFFE { return 0 }
+    1
+}
+
+@no_alloc
+pub fn dlibc_iswgraph(wc: i32) -> i32 {
+    if dlibc_iswprint(wc) != 0 && dlibc_iswspace(wc) == 0 { 1 } else { 0 }
+}
+
+@no_alloc
+pub fn dlibc_iswpunct(wc: i32) -> i32 {
+    if wc >= 0 && wc < 128 { return ctype.dlibc_ispunct(wc) }
+    if wc >= 0x00A1 && wc <= 0x00BF && wc != 0x00AA && wc != 0x00B5 && wc != 0x00BA { return 1 }
+    if wc == 0x00D7 || wc == 0x00F7 { return 1 }
+    if wc >= 0x2010 && wc <= 0x2027 { return 1 }
+    if wc >= 0x2030 && wc <= 0x205E { return 1 }
+    if wc >= 0x3001 && wc <= 0x3003 { return 1 }
+    if wc >= 0x3008 && wc <= 0x301F { return 1 }
+    if wc >= 0xFF01 && wc <= 0xFF0F { return 1 }
+    if wc >= 0xFF1A && wc <= 0xFF20 { return 1 }
+    if wc >= 0xFF3B && wc <= 0xFF40 { return 1 }
+    if wc >= 0xFF5B && wc <= 0xFF65 { return 1 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_towlower(wc: i32) -> i32 {
+    if wc >= 65 && wc <= 90 { return wc.wrapping_add(32) }
+    if (wc >= 0x00C0 && wc <= 0x00D6) || (wc >= 0x00D8 && wc <= 0x00DE) {
+        return wc.wrapping_add(32)
+    }
+    if wc == 0x0178 { return 0x00FF }
+    if wc >= 0x0100 && wc <= 0x0136 && wc.bit_and(1) == 0 { return wc.wrapping_add(1) }
+    if wc >= 0x0139 && wc <= 0x0147 && wc.bit_and(1) == 1 { return wc.wrapping_add(1) }
+    if wc >= 0x014A && wc <= 0x0176 && wc.bit_and(1) == 0 { return wc.wrapping_add(1) }
+    if wc >= 0x0179 && wc <= 0x017D && wc.bit_and(1) == 1 { return wc.wrapping_add(1) }
+    if (wc >= 0x0391 && wc <= 0x03A1) || (wc >= 0x03A3 && wc <= 0x03AB) {
+        return wc.wrapping_add(32)
+    }
+    if wc >= 0x0400 && wc <= 0x040F { return wc.wrapping_add(80) }
+    if wc >= 0x0410 && wc <= 0x042F { return wc.wrapping_add(32) }
+    wc
+}
+
+@no_alloc
+pub fn dlibc_towupper(wc: i32) -> i32 {
+    if wc >= 97 && wc <= 122 { return wc.wrapping_sub(32) }
+    if (wc >= 0x00E0 && wc <= 0x00F6) || (wc >= 0x00F8 && wc <= 0x00FE) {
+        return wc.wrapping_sub(32)
+    }
+    if wc == 0x00FF { return 0x0178 }
+    if wc >= 0x0101 && wc <= 0x0137 && wc.bit_and(1) == 1 { return wc.wrapping_sub(1) }
+    if wc >= 0x013A && wc <= 0x0148 && wc.bit_and(1) == 0 { return wc.wrapping_sub(1) }
+    if wc >= 0x014B && wc <= 0x0177 && wc.bit_and(1) == 1 { return wc.wrapping_sub(1) }
+    if wc >= 0x017A && wc <= 0x017E && wc.bit_and(1) == 0 { return wc.wrapping_sub(1) }
+    if wc >= 0x03B1 && wc <= 0x03C1 { return wc.wrapping_sub(32) }
+    if wc == 0x03C2 { return 0x03A3 }
+    if wc >= 0x03C3 && wc <= 0x03CB { return wc.wrapping_sub(32) }
+    if wc >= 0x0430 && wc <= 0x044F { return wc.wrapping_sub(32) }
+    if wc >= 0x0450 && wc <= 0x045F { return wc.wrapping_sub(80) }
+    wc
+}
+
+@no_alloc
+pub unsafe fn dlibc_wctype(name: *const u8) -> u64 {
+    if dstr.dlibc_strcmp(name, c"alnum".as_ptr().cast<u8>()) == 0 { return 1 }
+    if dstr.dlibc_strcmp(name, c"alpha".as_ptr().cast<u8>()) == 0 { return 2 }
+    if dstr.dlibc_strcmp(name, c"blank".as_ptr().cast<u8>()) == 0 { return 3 }
+    if dstr.dlibc_strcmp(name, c"cntrl".as_ptr().cast<u8>()) == 0 { return 4 }
+    if dstr.dlibc_strcmp(name, c"digit".as_ptr().cast<u8>()) == 0 { return 5 }
+    if dstr.dlibc_strcmp(name, c"graph".as_ptr().cast<u8>()) == 0 { return 6 }
+    if dstr.dlibc_strcmp(name, c"lower".as_ptr().cast<u8>()) == 0 { return 7 }
+    if dstr.dlibc_strcmp(name, c"print".as_ptr().cast<u8>()) == 0 { return 8 }
+    if dstr.dlibc_strcmp(name, c"punct".as_ptr().cast<u8>()) == 0 { return 9 }
+    if dstr.dlibc_strcmp(name, c"space".as_ptr().cast<u8>()) == 0 { return 10 }
+    if dstr.dlibc_strcmp(name, c"upper".as_ptr().cast<u8>()) == 0 { return 11 }
+    if dstr.dlibc_strcmp(name, c"xdigit".as_ptr().cast<u8>()) == 0 { return 12 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_iswctype(wc: i32, desc: u64) -> i32 {
+    match desc {
+        1 => dlibc_iswalnum(wc),
+        2 => dlibc_iswalpha(wc),
+        3 => dlibc_iswblank(wc),
+        4 => dlibc_iswcntrl(wc),
+        5 => dlibc_iswdigit(wc),
+        6 => dlibc_iswgraph(wc),
+        7 => dlibc_iswlower(wc),
+        8 => dlibc_iswprint(wc),
+        9 => dlibc_iswpunct(wc),
+        10 => dlibc_iswspace(wc),
+        11 => dlibc_iswupper(wc),
+        12 => dlibc_iswxdigit(wc),
+        _ => 0,
+    }
+}
+
+@no_alloc
+pub unsafe fn dlibc_wctrans(name: *const u8) -> u64 {
+    if dstr.dlibc_strcmp(name, c"tolower".as_ptr().cast<u8>()) == 0 { return 1 }
+    if dstr.dlibc_strcmp(name, c"toupper".as_ptr().cast<u8>()) == 0 { return 2 }
+    0
+}
+
+@no_alloc
+pub fn dlibc_towctrans(wc: i32, desc: u64) -> i32 {
+    match desc {
+        1 => dlibc_towlower(wc),
+        2 => dlibc_towupper(wc),
+        _ => wc,
+    }
+}
+
+// =============================================================================
+// Wide string-to-integer conversion (wcstol, wcstoul, wcstoll, wcstoull)
+// =============================================================================
+
+@no_alloc
+fn wide_digit_value(wc: i32) -> i32 {
+    if wc >= 48 && wc <= 57 { return wc.wrapping_sub(48) }
+    if wc >= 65 && wc <= 90 { return wc.wrapping_sub(55) }
+    if wc >= 97 && wc <= 122 { return wc.wrapping_sub(87) }
+    -1
+}
+
+@no_alloc
+unsafe fn wcsto_u64_core(nptr: *const i32, endptr: *mut *mut i32, base: i32, is_signed: bool) -> (u64, bool, bool) {
+    // Returns (magnitude_or_val, negative, overflowed).
+    if base != 0 && (base < 2 || base > 36) {
+        if !endptr.is_null() { endptr.write(nptr.cast_mut()) }
+        return (0, false, false)
+    }
+
+    mut p := nptr
+    while dlibc_iswspace(p.read()) != 0 {
+        p = p.add(usize(1))
+    }
+
+    mut neg := false
+    ch0 := p.read()
+    if ch0 == 45 {
+        neg = true
+        p = p.add(usize(1))
+    } else if ch0 == 43 {
+        p = p.add(usize(1))
+    }
+
+    mut b := base
+    if b == 0 {
+        if p.read() == 48 {
+            nx := p.add(usize(1)).read()
+            if nx == 120 || nx == 88 {
+                if wide_digit_value(p.add(usize(2)).read()) >= 0 && wide_digit_value(p.add(usize(2)).read()) < 16 {
+                    b = 16
+                    p = p.add(usize(2))
+                } else {
+                    b = 8
+                }
+            } else {
+                b = 8
+            }
+        } else {
+            b = 10
+        }
+    } else if b == 16 && p.read() == 48 {
+        nx := p.add(usize(1)).read()
+        if nx == 120 || nx == 88 {
+            d := wide_digit_value(p.add(usize(2)).read())
+            if d >= 0 && d < 16 {
+                p = p.add(usize(2))
+            }
+        }
+    }
+
+    bu := b.cast_unsigned()
+    bu64 := u64(bu)
+    limit: u64 = if is_signed {
+        if neg { I64_MIN_MAG_U64 } else { I64_MAX_U64 }
+    } else {
+        U64_MAX_VAL
+    }
+    cutoff := limit / bu64
+    cutlim := limit % bu64
+
+    mut acc: u64 = 0
+    mut any := false
+    mut overflow := false
+    while true {
+        d := wide_digit_value(p.read())
+        if d < 0 || d >= b { break }
+        any = true
+        du := u64(d.cast_unsigned())
+        if overflow || acc > cutoff || (acc == cutoff && du > cutlim) {
+            overflow = true
+        } else {
+            acc = acc.wrapping_mul(bu64).wrapping_add(du)
+        }
+        p = p.add(usize(1))
+    }
+
+    if !endptr.is_null() {
+        if any {
+            endptr.write(p.cast_mut())
+        } else {
+            endptr.write(nptr.cast_mut())
+        }
+    }
+    (acc, neg, overflow)
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcstol(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> i64 {
+    (mag, neg, overflow) := wcsto_u64_core(nptr, endptr, base, true)
+    if overflow {
+        return if neg { I64_MIN_VAL } else { I64_MAX_VAL }
+    }
+    if neg {
+        if mag == I64_MIN_MAG_U64 { return I64_MIN_VAL }
+        return i64(0).wrapping_sub(mag.cast_signed())
+    }
+    mag.cast_signed()
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcstoll(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> i64 {
+    dlibc_wcstol(nptr, endptr, base)
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcstoul(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> u64 {
+    (mag, neg, overflow) := wcsto_u64_core(nptr, endptr, base, false)
+    if overflow { return U64_MAX_VAL }
+    if neg { return u64(0).wrapping_sub(mag) }
+    mag
+}
+
+@no_alloc
+pub unsafe fn dlibc_wcstoull(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> u64 {
+    dlibc_wcstoul(nptr, endptr, base)
+}

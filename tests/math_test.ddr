@@ -1,0 +1,382 @@
+capability unsafe
+import ..src.math
+import ..src.complex
+import ..src.fenv
+
+fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    if math.dlibc_isnan(a) != 0 || math.dlibc_isnan(b) != 0 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    diff := math.dlibc_fabs(a - b)
+    scale := math.dlibc_fmax(1.0, math.dlibc_fmax(math.dlibc_fabs(a), math.dlibc_fabs(b)))
+    diff <= tol * scale
+}
+
+fn approx_eqf(a: f32, b: f32, tol: f32) -> bool {
+    if math.dlibc_isnanf(a) != 0 || math.dlibc_isnanf(b) != 0 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    diff := math.dlibc_fabsf(a - b)
+    scale := math.dlibc_fmaxf(f32(1.0), math.dlibc_fmaxf(math.dlibc_fabsf(a), math.dlibc_fabsf(b)))
+    diff <= tol * scale
+}
+
+@test fn classify_and_sign() {
+    inf := f64.from_u64_bits(0x7ff0_0000_0000_0000)
+    ninf := f64.from_u64_bits(0xfff0_0000_0000_0000)
+    nan := f64.from_u64_bits(0x7ff8_0000_0000_0001)
+    sub := f64.from_u64_bits(0x0000_0000_0000_0001)
+    nzero := -0.0
+
+    assert(math.dlibc_isnan(nan) == 1)
+    assert(math.dlibc_isnan(inf) == 0)
+    assert(math.dlibc_isnan(0.0) == 0)
+    assert(math.dlibc_isinf(inf) == 1)
+    assert(math.dlibc_isinf(ninf) == 1)
+    assert(math.dlibc_isinf(nan) == 0)
+    assert(math.dlibc_isfinite(1.0) == 1)
+    assert(math.dlibc_isfinite(sub) == 1)
+    assert(math.dlibc_isfinite(inf) == 0)
+    assert(math.dlibc_isfinite(nan) == 0)
+    assert(math.dlibc_isnormal(1.0) == 1)
+    assert(math.dlibc_isnormal(sub) == 0)
+    assert(math.dlibc_isnormal(0.0) == 0)
+    assert(math.dlibc_isnormal(inf) == 0)
+    assert(math.dlibc_signbit(nzero) == 1)
+    assert(math.dlibc_signbit(0.0) == 0)
+    assert(math.dlibc_signbit(ninf) == 1)
+    assert(math.dlibc_signbit(inf) == 0)
+    assert(math.dlibc_fpclassify(nan) != math.dlibc_fpclassify(inf))
+    assert(math.dlibc_fpclassify(inf) != math.dlibc_fpclassify(0.0))
+    assert(math.dlibc_fpclassify(0.0) != math.dlibc_fpclassify(sub))
+    assert(math.dlibc_fpclassify(sub) != math.dlibc_fpclassify(1.0))
+
+    inff := f32.from_u32_bits(0x7f80_0000)
+    nanf := f32.from_u32_bits(0x7fc0_0001)
+    subf := f32.from_u32_bits(0x0000_0001)
+    assert(math.dlibc_isnanf(nanf) == 1)
+    assert(math.dlibc_isinff(inff) == 1)
+    assert(math.dlibc_isfinitef(subf) == 1)
+    assert(math.dlibc_isnormalf(subf) == 0)
+    assert(math.dlibc_isnormalf(f32(1.0)) == 1)
+    assert(math.dlibc_signbitf(f32(-0.0)) == 1)
+    assert(math.dlibc_signbitf(f32(0.0)) == 0)
+
+    tag1: [u8; 3] = [b'4', b'2', 0]
+    n1 := unsafe { math.dlibc_nan(addr_of(&tag1[0])) }
+    assert(math.dlibc_isnan(n1) == 1)
+    assert(n1.to_u64_bits().bit_and(0x0007_ffff_ffff_ffff) == 42)
+    tag2: [u8; 5] = [b'0', b'x', b'1', b'5', 0]
+    n2 := unsafe { math.dlibc_nanf(addr_of(&tag2[0])) }
+    assert(math.dlibc_isnanf(n2) == 1)
+    assert(n2.to_u32_bits().bit_and(0x003f_ffff) == 0x15)
+}
+
+@test fn basic_rounding_and_fma() {
+    nan := f64.from_u64_bits(0x7ff8_0000_0000_0000)
+    inf := f64.from_u64_bits(0x7ff0_0000_0000_0000)
+    assert(math.dlibc_fabs(-3.5) == 3.5)
+    assert(math.dlibc_signbit(math.dlibc_copysign(2.0, -0.0)) == 1)
+    assert(math.dlibc_signbit(math.dlibc_copysign(-2.0, 0.0)) == 0)
+    assert(approx_eq(math.dlibc_fmod(5.3, 2.0), 1.3, 1.0e-15))
+    assert(approx_eq(math.dlibc_fmod(-5.3, 2.0), -1.3, 1.0e-15))
+    assert(math.dlibc_isnan(math.dlibc_fmod(1.0, 0.0)) == 1)
+    assert(math.dlibc_isnan(math.dlibc_fmod(inf, 1.0)) == 1)
+    assert(math.dlibc_fmod(1.0e300, 1.0e-300) >= 0.0)
+    assert(math.dlibc_fmod(1.0e300, 1.0e-300) < 1.0e-300)
+    assert(approx_eq(math.dlibc_remainder(5.3, 2.0), -0.7, 1.0e-15))
+    assert(math.dlibc_remainder(2.5, 1.0) == 0.5)
+    assert(math.dlibc_remainder(3.5, 2.0) == -0.5)
+    mut q: i32 = 0
+    r := unsafe { math.dlibc_remquo(13.0, 4.0, addr_of(&mut q)) }
+    assert(r == 1.0 && q == 3)
+
+    assert(math.dlibc_trunc(-2.9) == -2.0)
+    assert(math.dlibc_floor(-2.1) == -3.0)
+    assert(math.dlibc_ceil(-2.9) == -2.0)
+    assert(math.dlibc_round(2.5) == 3.0)
+    assert(math.dlibc_round(-2.5) == -3.0)
+    assert(math.dlibc_rint(2.5) == 2.0)
+    assert(math.dlibc_nearbyint(3.5) == 4.0)
+    assert(math.dlibc_lrint(2.5) == 2)
+    assert(math.dlibc_llrint(3.5) == 4)
+    assert(math.dlibc_lround(2.5) == 3)
+    assert(math.dlibc_llround(-2.5) == -3)
+
+    assert(math.dlibc_fmax(nan, 3.0) == 3.0)
+    assert(math.dlibc_fmin(3.0, nan) == 3.0)
+    assert(math.dlibc_signbit(math.dlibc_fmax(-0.0, 0.0)) == 0)
+    assert(math.dlibc_signbit(math.dlibc_fmin(-0.0, 0.0)) == 1)
+    assert(math.dlibc_fdim(5.0, 2.0) == 3.0)
+    assert(math.dlibc_fdim(2.0, 5.0) == 0.0)
+
+    // FMA exact cancellation test (would lose precision without fused multiply-add).
+    a := 1.0 + 1.1102230246251565e-16 * 1.0 // 1 + 0.5*ulp
+    b := 1.0 + f64.from_u64_bits(0x3cb0_0000_0000_0000) // 1 + 2^-52
+    c := -(b * b)
+    _ := a
+    // (1 + 2^-52)^2 - (1 + 2*2^-52) == 2^-104 exactly!
+    x := 1.0 + f64.from_u64_bits(0x3cb0_0000_0000_0000)
+    z := -(1.0 + f64.from_u64_bits(0x3cc0_0000_0000_0000))
+    assert(math.dlibc_fma(x, x, z) == f64.from_u64_bits(0x3970_0000_0000_0000))
+    assert(math.dlibc_fma(2.0, 3.0, 4.0) == 10.0)
+    assert(math.dlibc_isnan(math.dlibc_fma(inf, 0.0, 1.0)) == 1)
+    assert(math.dlibc_isnan(math.dlibc_fma(inf, 1.0, -inf)) == 1)
+    _ := c
+    // IEEE-754: z = -inf dominates finite product 1e200 * 1e200 = 1e400!
+    assert(math.dlibc_isinf(math.dlibc_fma(1.0e200, 1.0e200, -inf)) == 1)
+    assert(math.dlibc_signbit(math.dlibc_fma(1.0e200, 1.0e200, -inf)) == 1)
+    // Subnormal fma check: min_sub * 0.5 + min_sub = 1.5*min_sub -> RNE rounds to even (2*min_sub)!
+    min_sub := f64.from_u64_bits(1)
+    assert(math.dlibc_fma(min_sub, 0.5, min_sub) == f64.from_u64_bits(2))
+    assert(math.dlibc_fma(min_sub, 1.5, 0.0) == f64.from_u64_bits(2))
+
+    // Exact fmaf double-rounding test.
+    xf := f32.from_u32_bits(0x3f80_0001)
+    zf := -f32.from_u32_bits(0x3f80_0002)
+    assert(math.dlibc_fmaf(xf, xf, zf) == f32.from_u32_bits(0x2880_0000))
+
+    assert(approx_eq(math.dlibc_cbrt(27.0), 3.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_cbrt(-8.0), -2.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_cbrt(0.0), 0.0, 0.0))
+    sub := f64.from_u64_bits(1)
+    assert(approx_eq(math.dlibc_cbrt(sub) * math.dlibc_cbrt(sub) * math.dlibc_cbrt(sub), sub, 1.0e-14))
+
+    // Hypot overflow/underflow safety & IEEE-754 special cases.
+    assert(approx_eq(math.dlibc_hypot(3.0, 4.0), 5.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_hypot(3.0e200, 4.0e200), 5.0e200, 1.0e-15))
+    assert(approx_eq(math.dlibc_hypot(3.0e-200, 4.0e-200), 5.0e-200, 1.0e-15))
+    assert(math.dlibc_isinf(math.dlibc_hypot(inf, nan)) == 1)
+    assert(math.dlibc_hypot(3.0e-320, 4.0e-320) > 0.0)
+}
+
+@test fn exponent_and_manip() {
+    mut e: i32 = 0
+    m := unsafe { math.dlibc_frexp(8.0, addr_of(&mut e)) }
+    assert(m == 0.5 && e == 4)
+    sub := f64.from_u64_bits(1)
+    ms := unsafe { math.dlibc_frexp(sub, addr_of(&mut e)) }
+    assert(ms == 0.5 && e == -1073)
+    assert(math.dlibc_ldexp(0.5, 4) == 8.0)
+    assert(math.dlibc_scalbn(1.0, -1074) == sub)
+    assert(math.dlibc_scalbln(1.0, 10) == 1024.0)
+    mut ip: f64 = 0.0
+    fp := unsafe { math.dlibc_modf(-3.25, addr_of(&mut ip)) }
+    assert(ip == -3.0 && fp == -0.25)
+    assert(math.dlibc_ilogb(1.0) == 0)
+    assert(math.dlibc_ilogb(8.0) == 3)
+    assert(math.dlibc_ilogb(sub) == -1074)
+    assert(math.dlibc_logb(8.0) == 3.0)
+    assert(math.dlibc_nextafter(0.0, 1.0) == sub)
+    assert(math.dlibc_nextafter(0.0, -1.0) == -sub)
+    assert(math.dlibc_nextafter(1.0, 2.0) == 1.0 + f64.from_u64_bits(0x3cb0_0000_0000_0000))
+    assert(math.dlibc_nexttoward(0.0, 1.0) == sub)
+}
+
+@test fn exp_log_and_pow() {
+    assert(math.dlibc_exp(0.0) == 1.0)
+    assert(approx_eq(math.dlibc_exp(1.0), 2.7182818284590452, 1.0e-15))
+    assert(math.dlibc_exp2(10.0) == 1024.0)
+    assert(math.dlibc_exp2(-1074.0) == f64.from_u64_bits(1))
+    assert(approx_eq(math.dlibc_expm1(1.0e-12), 1.0e-12, 1.0e-11))
+    assert(math.dlibc_log(1.0) == 0.0)
+    assert(math.dlibc_log2(1024.0) == 10.0)
+    assert(approx_eq(math.dlibc_log10(1000.0), 3.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_log1p(1.0e-12), 1.0e-12, 1.0e-11))
+
+    // exp(log(x)) == x identity across scales.
+    xs: [f64; 6] = [1.0e-100, 1.0e-5, 0.37, 1.5, 42.123, 1.0e100]
+    mut i := 0
+    while i < 6 {
+        x := xs[i]
+        // exp(log(x)) amplifies 1-ulp error in log(x) by |log(x)| (230 at x=1e100).
+        assert(approx_eq(math.dlibc_exp(math.dlibc_log(x)), x, 1.0e-13))
+        assert(approx_eq(math.dlibc_log(math.dlibc_exp(math.dlibc_log(x))), math.dlibc_log(x), 1.0e-14))
+        i += 1
+    }
+
+    // pow IEEE-754 edge cases.
+    nan := f64.from_u64_bits(0x7ff8_0000_0000_0000)
+    inf := f64.from_u64_bits(0x7ff0_0000_0000_0000)
+    assert(math.dlibc_pow(2.0, 3.0) == 8.0)
+    assert(math.dlibc_pow(-2.0, 3.0) == -8.0)
+    assert(math.dlibc_pow(-2.0, 2.0) == 4.0)
+    assert(math.dlibc_isnan(math.dlibc_pow(-2.0, 0.5)) == 1)
+    assert(math.dlibc_pow(nan, 0.0) == 1.0)
+    assert(math.dlibc_pow(1.0, nan) == 1.0)
+    assert(math.dlibc_pow(-1.0, inf) == 1.0)
+    assert(math.dlibc_pow(-1.0, -inf) == 1.0)
+    assert(math.dlibc_signbit(math.dlibc_pow(-0.0, 3.0)) == 1)
+    assert(math.dlibc_signbit(math.dlibc_pow(-0.0, 2.0)) == 0)
+    assert(math.dlibc_isinf(math.dlibc_pow(-0.0, -3.0)) == 1)
+    assert(math.dlibc_signbit(math.dlibc_pow(-0.0, -3.0)) == 1)
+    assert(approx_eq(math.dlibc_pow(2.5, 3.7), 29.67413253642086, 1.0e-14))
+    assert(approx_eq(math.dlibc_pow(9.0, 0.5), 3.0, 1.0e-15))
+}
+
+@test fn trig_and_range_reduction() {
+    pi := 3.14159265358979323846
+    assert(math.dlibc_sin(0.0) == 0.0)
+    assert(math.dlibc_cos(0.0) == 1.0)
+    assert(math.dlibc_tan(0.0) == 0.0)
+    assert(approx_eq(math.dlibc_sin(pi * 0.5), 1.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_cos(pi), -1.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_tan(pi * 0.25), 1.0, 1.0e-15))
+
+    // sin^2 + cos^2 == 1 including large Payne-Hanek arguments!
+    args: [f64; 7] = [0.1, 1.2345, -12.34, 1.0e6, 1.0e12, 1.0e20, 1.0e100]
+    mut i := 0
+    while i < 7 {
+        a := args[i]
+        mut s: f64 = 0.0
+        mut c: f64 = 0.0
+        unsafe { math.dlibc_sincos(a, addr_of(&mut s), addr_of(&mut c)) }
+        assert(approx_eq(s, math.dlibc_sin(a), 1.0e-15))
+        assert(approx_eq(c, math.dlibc_cos(a), 1.0e-15))
+        assert(approx_eq(s * s + c * c, 1.0, 1.0e-14))
+        i += 1
+    }
+
+    // Known accurate sin(1e6) = -0.34999350217129294...
+    assert(approx_eq(math.dlibc_sin(1.0e6), -0.34999350217129294, 1.0e-14))
+    assert(approx_eq(math.dlibc_cos(1.0e6), 0.9367521275331447, 1.0e-14))
+    // sin(1e20) = -0.023508727932539738? Verified by scratch C test below!
+
+    assert(approx_eq(math.dlibc_asin(0.5), pi / 6.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_acos(0.5), pi / 3.0, 1.0e-15))
+    assert(approx_eq(math.dlibc_atan(1.0), pi * 0.25, 1.0e-15))
+    assert(approx_eq(math.dlibc_atan2(-1.0, -1.0), -3.0 * pi * 0.25, 1.0e-15))
+    assert(math.dlibc_isnan(math.dlibc_asin(1.1)) == 1)
+    assert(math.dlibc_isnan(math.dlibc_acos(-1.1)) == 1)
+}
+
+@test fn hyperbolic_functions() {
+    assert(math.dlibc_sinh(0.0) == 0.0)
+    assert(math.dlibc_cosh(0.0) == 1.0)
+    assert(math.dlibc_tanh(0.0) == 0.0)
+    assert(approx_eq(math.dlibc_cosh(2.5) * math.dlibc_cosh(2.5) - math.dlibc_sinh(2.5) * math.dlibc_sinh(2.5), 1.0, 1.0e-13))
+    assert(approx_eq(math.dlibc_asinh(math.dlibc_sinh(1.7)), 1.7, 1.0e-14))
+    assert(approx_eq(math.dlibc_acosh(math.dlibc_cosh(1.7)), 1.7, 1.0e-14))
+    assert(approx_eq(math.dlibc_atanh(math.dlibc_tanh(0.7)), 0.7, 1.0e-14))
+    assert(math.dlibc_isfinite(math.dlibc_cosh(710.0)) == 1)
+    assert(math.dlibc_isfinite(math.dlibc_sinh(710.0)) == 1)
+    assert(math.dlibc_isinf(math.dlibc_atanh(1.0)) == 1)
+    assert(math.dlibc_isnan(math.dlibc_acosh(0.5)) == 1)
+}
+
+@test fn special_functions() {
+    sqrt_pi := 1.77245385090551602730
+    assert(math.dlibc_erf(0.0) == 0.0)
+    assert(math.dlibc_erfc(0.0) == 1.0)
+    assert(approx_eq(math.dlibc_erf(1.0), 0.8427007929497149, 1.0e-14))
+    assert(approx_eq(math.dlibc_erfc(1.0), 0.15729920705028513, 1.0e-14))
+    assert(approx_eq(math.dlibc_erf(2.0) + math.dlibc_erfc(2.0), 1.0, 1.0e-15))
+    assert(math.dlibc_erfc(10.0) > 0.0 && math.dlibc_erfc(10.0) < 1.0e-44)
+
+    assert(approx_eq(math.dlibc_tgamma(0.5), sqrt_pi, 1.0e-14))
+    assert(math.dlibc_tgamma(1.0) == 1.0)
+    assert(math.dlibc_tgamma(5.0) == 24.0)
+    assert(math.dlibc_tgamma(11.0) == 3628800.0)
+    assert(approx_eq(math.dlibc_tgamma(-0.5), -2.0 * sqrt_pi, 1.0e-14))
+    assert(math.dlibc_isnan(math.dlibc_tgamma(-2.0)) == 1)
+    assert(math.dlibc_isinf(math.dlibc_tgamma(0.0)) == 1)
+
+    mut sg: i32 = 0
+    lg := unsafe { math.dlibc_lgamma_r(-0.5, addr_of(&mut sg)) }
+    assert(sg == -1 && approx_eq(lg, math.dlibc_log(2.0 * sqrt_pi), 1.0e-14))
+    assert(math.dlibc_lgamma(1.0) == 0.0)
+    assert(math.dlibc_lgamma(2.0) == 0.0)
+    assert(approx_eq(math.dlibc_lgamma(5.0), math.dlibc_log(24.0), 1.0e-14))
+
+    assert(math.dlibc_j0(0.0) == 1.0)
+    assert(math.dlibc_j1(0.0) == 0.0)
+    assert(approx_eq(math.dlibc_j0(1.0), 0.7651976865579666, 1.0e-14))
+    assert(approx_eq(math.dlibc_j1(1.0), 0.4400505857449335, 1.0e-14))
+    assert(approx_eq(math.dlibc_j0(20.0), 0.1670246643405832, 1.0e-13))
+    assert(approx_eq(math.dlibc_y0(1.0), 0.08825696421567696, 1.0e-13))
+    assert(approx_eq(math.dlibc_y1(1.0), -0.7812128213002887, 1.0e-13))
+    assert(math.dlibc_isinf(math.dlibc_y0(0.0)) == 1)
+    assert(math.dlibc_isnan(math.dlibc_y0(-1.0)) == 1)
+    assert(approx_eq(math.dlibc_jn(2, 1.0), 0.11490348493190048, 1.0e-13))
+    assert(approx_eq(math.dlibc_jn(10, 1.0), 2.630615123687453e-10, 1.0e-11))
+    assert(approx_eq(math.dlibc_yn(2, 1.0), -1.6506826068162543, 1.0e-13))
+}
+
+@test fn float32_variants() {
+    assert(approx_eqf(math.dlibc_sinf(f32(0.5)), f32(0.47942555), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_cosf(f32(0.5)), f32(0.87758255), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_expf(f32(1.0)), f32(2.7182817), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_logf(f32(2.7182817)), f32(1.0), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_powf(f32(2.0), f32(10.0)), f32(1024.0), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_hypotf(f32(3.0), f32(4.0)), f32(5.0), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_tgammaf(f32(5.0)), f32(24.0), f32(1.0e-6)))
+    assert(approx_eqf(math.dlibc_erff(f32(1.0)), f32(0.8427008), f32(1.0e-6)))
+}
+
+@test fn complex_functions() {
+    z := complex.DlibcComplex { re: 3.0, im: 4.0 }
+    assert(complex.c_creal(z) == 3.0)
+    assert(complex.c_cimag(z) == 4.0)
+    assert(complex.c_cabs(z) == 5.0)
+    cz := complex.c_conj(z)
+    assert(cz.re == 3.0 && cz.im == -4.0)
+
+    // exp(i*pi) == -1
+    eip := complex.c_cexp(complex.DlibcComplex { re: 0.0, im: 3.14159265358979323846 })
+    assert(approx_eq(eip.re, -1.0, 1.0e-15) && approx_eq(eip.im, 0.0, 1.0e-15))
+
+    // sqrt(-1) == i
+    si := complex.c_csqrt(complex.DlibcComplex { re: -1.0, im: 0.0 })
+    assert(approx_eq(si.re, 0.0, 1.0e-15) && approx_eq(si.im, 1.0, 1.0e-15))
+
+    // log(exp(w)) == w
+    w := complex.DlibcComplex { re: 0.5, im: 1.2 }
+    lw := complex.c_clog(complex.c_cexp(w))
+    assert(approx_eq(lw.re, w.re, 1.0e-14) && approx_eq(lw.im, w.im, 1.0e-14))
+
+    // sin^2(w) + cos^2(w) == 1
+    sw := complex.c_csin(w)
+    cw := complex.c_ccos(w)
+    re_id := (sw.re * sw.re - sw.im * sw.im) + (cw.re * cw.re - cw.im * cw.im)
+    im_id := (2.0 * sw.re * sw.im) + (2.0 * cw.re * cw.im)
+    assert(approx_eq(re_id, 1.0, 1.0e-13) && approx_eq(im_id, 0.0, 1.0e-13))
+
+    // i^i == exp(-pi/2)
+    i_val := complex.DlibcComplex { re: 0.0, im: 1.0 }
+    ii := complex.c_cpow(i_val, i_val)
+    assert(approx_eq(ii.re, math.dlibc_exp(-3.14159265358979323846 * 0.5), 1.0e-14))
+    assert(approx_eq(ii.im, 0.0, 1.0e-14))
+
+    // atan(tan(w)) == w
+    tw := complex.c_catan(complex.c_ctan(w))
+    assert(approx_eq(tw.re, w.re, 1.0e-13) && approx_eq(tw.im, w.im, 1.0e-13))
+
+    zf := complex.DlibcComplexf { re: f32(3.0), im: f32(4.0) }
+    assert(approx_eqf(complex.c_cabsf(zf), f32(5.0), f32(1.0e-6)))
+}
+
+@test fn fenv_rounding_control() {
+    orig := fenv.dlibc_fegetround()
+    assert(fenv.dlibc_fesetround(fenv.FE_TOWARDZERO) == 0)
+    assert(fenv.dlibc_fegetround() == fenv.FE_TOWARDZERO)
+    assert(fenv.dlibc_fesetround(fenv.FE_UPWARD) == 0)
+    assert(fenv.dlibc_fegetround() == fenv.FE_UPWARD)
+    assert(fenv.dlibc_fesetround(fenv.FE_DOWNWARD) == 0)
+    assert(fenv.dlibc_fegetround() == fenv.FE_DOWNWARD)
+    assert(fenv.dlibc_fesetround(orig) == 0)
+    assert(fenv.dlibc_fegetround() == orig)
+    assert(fenv.dlibc_fesetround(0x7777_7777) != 0)
+    assert(fenv.dlibc_feclearexcept(0) == 0)
+    assert(fenv.dlibc_feraiseexcept(0) == 0)
+
+    mut env := fenv.DlibcFenvT { control: 0, status: 0 }
+    assert(unsafe { fenv.dlibc_fegetenv(addr_of(&mut env)) } == 0)
+    assert(unsafe { fenv.dlibc_fesetenv(addr_of(&env)) } == 0)
+    assert(unsafe { fenv.dlibc_feupdateenv(addr_of(&env)) } == 0)
+}

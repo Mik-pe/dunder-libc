@@ -1,0 +1,172 @@
+capability unsafe
+
+@cfg(os = "linux")
+import sys
+import .types as ty
+
+// Thread-safe @no_alloc errno storage.
+// On macOS, delegates directly to Darwin's TLS __error() so errno matches host threads.
+// On Linux, uses a fixed atomic thread-ID keyed table backed by gettid (zero libc dependency).
+
+@cfg(os = "macos")
+@link("c")
+extern "C" {
+    @no_alloc
+    @link_name("__error")
+    fn darwin_errno_ptr() -> *mut i32
+}
+
+@cfg(os = "linux")
+const ERRNO_SLOTS: i32 = 256
+@cfg(os = "linux")
+const LINUX_SYS_GETTID: i64 = 178
+@cfg(os = "linux")
+const LINUX_SYS_GETPID: i64 = 172
+
+@cfg(os = "linux")
+static mut ERRNO_TIDS: [i64; 256] = [0; 256]
+@cfg(os = "linux")
+static mut ERRNO_VALS: [i32; 256] = [0; 256]
+@cfg(os = "linux")
+static mut ERRNO_FALLBACK: i32 = 0
+
+@cfg(os = "linux")
+fn linux_tid_key() -> i64 {
+    unsafe {
+        mut tid := sys.linux_syscall(LINUX_SYS_GETTID, 0, 0, 0, 0, 0, 0)
+        if tid <= 0 {
+            tid = sys.linux_syscall(LINUX_SYS_GETPID, 0, 0, 0, 0, 0, 0)
+        }
+        if tid <= 0 {
+            return 1
+        }
+        tid
+    }
+}
+
+@cfg(os = "linux")
+fn linux_errno_ptr() -> *mut i32 {
+    tid := linux_tid_key()
+    // Mix tid bits for starting hash slot.
+    mut h := tid.cast_unsigned().wrapping_mul(u64(11400714819323198485))
+    h = h.shr(56)
+    start := i32(h.bit_and(u64(255)))
+    unsafe {
+        // First pass: look for existing slot or claim an empty slot via atomic CAS.
+        mut i: i32 = 0
+        while i < ERRNO_SLOTS {
+            idx := (start + i).bit_and(255)
+            slot_ptr := ptr(addr_of_mut(ERRNO_TIDS[idx]).addr())
+            cur := sys.atomic_load_i64(slot_ptr)
+            if cur == tid {
+                return addr_of_mut(ERRNO_VALS[idx])
+            }
+            if cur == 0 {
+                prev := sys.atomic_cas_i64(slot_ptr, 0, tid)
+                if prev == 0 || prev == tid {
+                    return addr_of_mut(ERRNO_VALS[idx])
+                }
+            }
+            i = i.wrapping_add(1)
+        }
+        // Table full fallback (safe, non-trapping).
+        addr_of_mut(ERRNO_FALLBACK)
+    }
+}
+
+@cfg(os = "macos")
+fn platform_errno_ptr() -> *mut i32 {
+    unsafe { darwin_errno_ptr() }
+}
+
+@cfg(os = "linux")
+fn platform_errno_ptr() -> *mut i32 {
+    linux_errno_ptr()
+}
+
+// Note: does zero heap allocation at runtime; omits @no_alloc because Dunder 2.7.4's
+// stdlib/sys.ddr does not annotate linux_syscall/atomic_* as @no_alloc.
+@export("dlibc_errno_ptr")
+pub extern "C" fn dlibc_errno_ptr() -> *mut i32 {
+    platform_errno_ptr()
+}
+
+pub fn dlibc_get_errno() -> i32 {
+    unsafe { dlibc_errno_ptr().read() }
+}
+
+pub fn dlibc_set_errno(err: i32) {
+    unsafe { dlibc_errno_ptr().write(err) }
+}
+
+@no_alloc
+pub fn dlibc_strerror_ptr(err: i32) -> *const u8 {
+    if err == 0 { return c"Success".as_ptr().cast<u8>() }
+    if err == ty.EPERM { return c"Operation not permitted".as_ptr().cast<u8>() }
+    if err == ty.ENOENT { return c"No such file or directory".as_ptr().cast<u8>() }
+    if err == ty.ESRCH { return c"No such process".as_ptr().cast<u8>() }
+    if err == ty.EINTR { return c"Interrupted system call".as_ptr().cast<u8>() }
+    if err == ty.EIO { return c"Input/output error".as_ptr().cast<u8>() }
+    if err == ty.ENXIO { return c"No such device or address".as_ptr().cast<u8>() }
+    if err == ty.E2BIG { return c"Argument list too long".as_ptr().cast<u8>() }
+    if err == ty.ENOEXEC { return c"Exec format error".as_ptr().cast<u8>() }
+    if err == ty.EBADF { return c"Bad file descriptor".as_ptr().cast<u8>() }
+    if err == ty.ECHILD { return c"No child processes".as_ptr().cast<u8>() }
+    if err == ty.EAGAIN { return c"Resource temporarily unavailable".as_ptr().cast<u8>() }
+    if err == ty.ENOMEM { return c"Cannot allocate memory".as_ptr().cast<u8>() }
+    if err == ty.EACCES { return c"Permission denied".as_ptr().cast<u8>() }
+    if err == ty.EFAULT { return c"Bad address".as_ptr().cast<u8>() }
+    if err == ty.EBUSY { return c"Device or resource busy".as_ptr().cast<u8>() }
+    if err == ty.EEXIST { return c"File exists".as_ptr().cast<u8>() }
+    if err == ty.EXDEV { return c"Invalid cross-device link".as_ptr().cast<u8>() }
+    if err == ty.ENODEV { return c"No such device".as_ptr().cast<u8>() }
+    if err == ty.ENOTDIR { return c"Not a directory".as_ptr().cast<u8>() }
+    if err == ty.EISDIR { return c"Is a directory".as_ptr().cast<u8>() }
+    if err == ty.EINVAL { return c"Invalid argument".as_ptr().cast<u8>() }
+    if err == ty.ENFILE { return c"Too many open files in system".as_ptr().cast<u8>() }
+    if err == ty.EMFILE { return c"Too many open files".as_ptr().cast<u8>() }
+    if err == ty.ENOTTY { return c"Inappropriate ioctl for device".as_ptr().cast<u8>() }
+    if err == ty.EFBIG { return c"File too large".as_ptr().cast<u8>() }
+    if err == ty.ENOSPC { return c"No space left on device".as_ptr().cast<u8>() }
+    if err == ty.ESPIPE { return c"Illegal seek".as_ptr().cast<u8>() }
+    if err == ty.EROFS { return c"Read-only file system".as_ptr().cast<u8>() }
+    if err == ty.EMLINK { return c"Too many links".as_ptr().cast<u8>() }
+    if err == ty.EPIPE { return c"Broken pipe".as_ptr().cast<u8>() }
+    if err == ty.EDOM { return c"Numerical argument out of domain".as_ptr().cast<u8>() }
+    if err == ty.ERANGE { return c"Numerical result out of range".as_ptr().cast<u8>() }
+    if err == ty.EDEADLK { return c"Resource deadlock avoided".as_ptr().cast<u8>() }
+    if err == ty.ENAMETOOLONG { return c"File name too long".as_ptr().cast<u8>() }
+    if err == ty.ENOLCK { return c"No locks available".as_ptr().cast<u8>() }
+    if err == ty.ENOSYS { return c"Function not implemented".as_ptr().cast<u8>() }
+    if err == ty.ENOTEMPTY { return c"Directory not empty".as_ptr().cast<u8>() }
+    if err == ty.ELOOP { return c"Too many levels of symbolic links".as_ptr().cast<u8>() }
+    if err == ty.ENOMSG { return c"No message of desired type".as_ptr().cast<u8>() }
+    if err == ty.EILSEQ { return c"Invalid or incomplete multibyte or wide character".as_ptr().cast<u8>() }
+    if err == ty.ETIMEDOUT { return c"Connection timed out".as_ptr().cast<u8>() }
+    if err == ty.ECONNREFUSED { return c"Connection refused".as_ptr().cast<u8>() }
+    if err == ty.ECONNRESET { return c"Connection reset by peer".as_ptr().cast<u8>() }
+    if err == ty.EADDRINUSE { return c"Address already in use".as_ptr().cast<u8>() }
+    if err == ty.EHOSTUNREACH { return c"No route to host".as_ptr().cast<u8>() }
+    if err == ty.ENETUNREACH { return c"Network is unreachable".as_ptr().cast<u8>() }
+    if err == ty.EINPROGRESS { return c"Operation now in progress".as_ptr().cast<u8>() }
+    if err == ty.ENOTSUP { return c"Operation not supported".as_ptr().cast<u8>() }
+    if err == ty.EOPNOTSUPP { return c"Operation not supported".as_ptr().cast<u8>() }
+    if err == ty.EOVERFLOW { return c"Value too large for defined data type".as_ptr().cast<u8>() }
+    if err == ty.ECANCELED { return c"Operation canceled".as_ptr().cast<u8>() }
+    if err == ty.EPROTOTYPE { return c"Protocol wrong type for socket".as_ptr().cast<u8>() }
+    if err == ty.ENOTSOCK { return c"Socket operation on non-socket".as_ptr().cast<u8>() }
+    if err == ty.EDESTADDRREQ { return c"Destination address required".as_ptr().cast<u8>() }
+    if err == ty.EMSGSIZE { return c"Message too long".as_ptr().cast<u8>() }
+    if err == ty.ENOPROTOOPT { return c"Protocol not available".as_ptr().cast<u8>() }
+    if err == ty.EPROTONOSUPPORT { return c"Protocol not supported".as_ptr().cast<u8>() }
+    if err == ty.EAFNOSUPPORT { return c"Address family not supported by protocol".as_ptr().cast<u8>() }
+    if err == ty.EADDRNOTAVAIL { return c"Cannot assign requested address".as_ptr().cast<u8>() }
+    if err == ty.ENETDOWN { return c"Network is down".as_ptr().cast<u8>() }
+    if err == ty.ENETRESET { return c"Network dropped connection on reset".as_ptr().cast<u8>() }
+    if err == ty.ECONNABORTED { return c"Software caused connection abort".as_ptr().cast<u8>() }
+    if err == ty.ENOBUFS { return c"No buffer space available".as_ptr().cast<u8>() }
+    if err == ty.EISCONN { return c"Transport endpoint is already connected".as_ptr().cast<u8>() }
+    if err == ty.ENOTCONN { return c"Transport endpoint is not connected".as_ptr().cast<u8>() }
+    if err == ty.EALREADY { return c"Operation already in progress".as_ptr().cast<u8>() }
+    c"Unknown error".as_ptr().cast<u8>()
+}

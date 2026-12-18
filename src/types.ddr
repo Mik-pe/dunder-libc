@@ -1,0 +1,621 @@
+capability unsafe
+
+// Shared C-ABI structs, callback typedefs, and platform constants for dunder-libc.
+// Note: Dunder struct fields omit `pub`; fields are accessible across modules.
+
+// ============================================================================
+// Variadic bridge ABI (matches include/dunder_libc.h and shim/varargs.c)
+// ============================================================================
+
+pub const DLIBC_VA_I32: u32 = 1
+pub const DLIBC_VA_I64: u32 = 2
+pub const DLIBC_VA_U32: u32 = 3
+pub const DLIBC_VA_U64: u32 = 4
+pub const DLIBC_VA_F64: u32 = 5
+pub const DLIBC_VA_PTR: u32 = 6
+pub const DLIBC_VA_LONG_DBL: u32 = 7
+pub const DLIBC_VA_ISIZE: u32 = 8
+pub const DLIBC_VA_USIZE: u32 = 9
+pub const DLIBC_VA_CHAR_PTR: u32 = 10
+
+@repr(C)
+pub struct DlibcVaVal {
+    bits: u64,
+    kind: u32,
+    pad: u32,
+}
+
+pub type DlibcVaNextFn = extern "C" fn(ctx: *mut u8, kind: u32, out: *mut DlibcVaVal)
+pub type DlibcWriteFn = extern "C" fn(ctx: *mut u8, ptr: *const u8, len: usize) -> i32
+pub type DlibcPeekFn = extern "C" fn(ctx: *mut u8) -> i32
+pub type DlibcGetFn = extern "C" fn(ctx: *mut u8) -> i32
+pub type DlibcUngetFn = extern "C" fn(ctx: *mut u8, ch: i32) -> i32
+
+// ============================================================================
+// Standard C & POSIX @repr(C) structs (LP64: arm64-macos, arm64-linux, x86_64-linux)
+// ============================================================================
+
+@repr(C)
+pub struct DivT {
+    quot: i32,
+    rem: i32,
+}
+
+@repr(C)
+pub struct LdivT {
+    quot: i64,
+    rem: i64,
+}
+
+@repr(C)
+pub struct LldivT {
+    quot: i64,
+    rem: i64,
+}
+
+@repr(C)
+pub struct ImaxdivT {
+    quot: i64,
+    rem: i64,
+}
+
+@repr(C)
+pub struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+@cfg(os = "macos")
+@repr(C)
+pub struct Timeval {
+    tv_sec: i64,
+    tv_usec: i32,
+    pad: i32,
+}
+
+@cfg(os = "linux")
+@repr(C)
+pub struct Timeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+@repr(C)
+pub struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const u8,
+}
+
+@repr(C)
+pub struct Lconv {
+    decimal_point: *mut u8,
+    thousands_sep: *mut u8,
+    grouping: *mut u8,
+    int_curr_symbol: *mut u8,
+    currency_symbol: *mut u8,
+    mon_decimal_point: *mut u8,
+    mon_thousands_sep: *mut u8,
+    mon_grouping: *mut u8,
+    positive_sign: *mut u8,
+    negative_sign: *mut u8,
+    int_frac_digits: i8,
+    frac_digits: i8,
+    p_cs_precedes: i8,
+    p_sep_by_space: i8,
+    n_cs_precedes: i8,
+    n_sep_by_space: i8,
+    p_sign_posn: i8,
+    n_sign_posn: i8,
+    int_p_cs_precedes: i8,
+    int_p_sep_by_space: i8,
+    int_n_cs_precedes: i8,
+    int_n_sep_by_space: i8,
+    int_p_sign_posn: i8,
+    int_n_sign_posn: i8,
+    pad0: i8,
+    pad1: i8,
+}
+
+@repr(C)
+pub struct Pollfd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+@repr(C)
+pub struct Iovec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+@repr(C)
+pub struct DlibcStat {
+    st_dev: u64,
+    st_ino: u64,
+    st_mode: u32,
+    st_nlink: u32,
+    st_uid: u32,
+    st_gid: u32,
+    st_rdev: u64,
+    st_size: i64,
+    st_blksize: i64,
+    st_blocks: i64,
+    st_atim: Timespec,
+    st_mtim: Timespec,
+    st_ctim: Timespec,
+}
+
+@repr(C)
+pub struct DlibcDirent {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_pad: u8,
+    d_name: [u8; 256],
+}
+
+// Buffered stdio stream layout shared between src/stdio.ddr and include/stdio.h (128 bytes on LP64).
+@repr(C)
+pub struct DlibcFile {
+    fd: i32,
+    flags: i32,
+    buf: *mut u8,
+    buf_cap: usize,
+    pos: usize,
+    len: usize,
+    unget_buf: i32,
+    unget_has: i32,
+    mode: i32,
+    err: i32,
+    lock: u32,
+    pad: u32,
+    mem_len: usize,
+    mem_ptr: *mut *mut u8,
+    mem_sz_ptr: *mut usize,
+    cookie: *mut u8,
+    read_fn: *mut u8,
+    write_fn: *mut u8,
+    seek_fn: *mut u8,
+    close_fn: *mut u8,
+}
+
+// DlibcFile flag bits
+pub const DLIBC_F_READ: i32 = 1
+pub const DLIBC_F_WRITE: i32 = 2
+pub const DLIBC_F_APPEND: i32 = 4
+pub const DLIBC_F_EOF: i32 = 16
+pub const DLIBC_F_ERR: i32 = 32
+pub const DLIBC_F_OWN_BUF: i32 = 64
+pub const DLIBC_F_IOFBF: i32 = 0
+pub const DLIBC_F_IOLBF: i32 = 128
+pub const DLIBC_F_IONBF: i32 = 256
+pub const DLIBC_F_OPEN: i32 = 512
+pub const DLIBC_F_MEM: i32 = 1024
+pub const DLIBC_F_DYN_MEM: i32 = 2048
+
+// Dirent file types (POSIX / BSD / Linux)
+pub const DT_UNKNOWN: u8 = 0
+pub const DT_FIFO: u8 = 1
+pub const DT_CHR: u8 = 2
+pub const DT_DIR: u8 = 4
+pub const DT_BLK: u8 = 6
+pub const DT_REG: u8 = 8
+pub const DT_LNK: u8 = 10
+pub const DT_SOCK: u8 = 12
+
+// File mode bits (POSIX octal constants as hex)
+pub const S_IFMT: u32 = 0xf000
+pub const S_IFIFO: u32 = 0x1000
+pub const S_IFCHR: u32 = 0x2000
+pub const S_IFDIR: u32 = 0x4000
+pub const S_IFBLK: u32 = 0x6000
+pub const S_IFREG: u32 = 0x8000
+pub const S_IFLNK: u32 = 0xa000
+pub const S_IFSOCK: u32 = 0xc000
+
+// Standard file descriptors
+pub const STDIN_FILENO: i32 = 0
+pub const STDOUT_FILENO: i32 = 1
+pub const STDERR_FILENO: i32 = 2
+
+// lseek whence
+pub const SEEK_SET: i32 = 0
+pub const SEEK_CUR: i32 = 1
+pub const SEEK_END: i32 = 2
+
+// access modes
+pub const F_OK: i32 = 0
+pub const X_OK: i32 = 1
+pub const W_OK: i32 = 2
+pub const R_OK: i32 = 4
+
+// mmap protection flags
+pub const PROT_NONE: i32 = 0x0
+pub const PROT_READ: i32 = 0x1
+pub const PROT_WRITE: i32 = 0x2
+pub const PROT_EXEC: i32 = 0x4
+
+// mmap MAP_FAILED sentinel ((void *)-1)
+pub const MAP_FAILED_ADDR: usize = 0xffffffffffffffff
+
+// fcntl commands & flags
+pub const F_DUPFD: i32 = 0
+pub const F_GETFD: i32 = 1
+pub const F_SETFD: i32 = 2
+pub const F_GETFL: i32 = 3
+pub const F_SETFL: i32 = 4
+pub const FD_CLOEXEC: i32 = 1
+
+// poll event bits
+pub const POLLIN: i16 = 0x0001
+pub const POLLPRI: i16 = 0x0002
+pub const POLLOUT: i16 = 0x0004
+pub const POLLERR: i16 = 0x0008
+pub const POLLHUP: i16 = 0x0010
+pub const POLLNVAL: i16 = 0x0020
+
+// waitpid options
+pub const WNOHANG: i32 = 1
+pub const WUNTRACED: i32 = 2
+
+// ============================================================================
+// Platform-specific errno constants
+// ============================================================================
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const ESRCH: i32 = 3
+pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
+pub const ENXIO: i32 = 6
+pub const E2BIG: i32 = 7
+pub const ENOEXEC: i32 = 8
+pub const EBADF: i32 = 9
+pub const ECHILD: i32 = 10
+pub const ENOMEM: i32 = 12
+pub const EACCES: i32 = 13
+pub const EFAULT: i32 = 14
+pub const EBUSY: i32 = 16
+pub const EEXIST: i32 = 17
+pub const EXDEV: i32 = 18
+pub const ENODEV: i32 = 19
+pub const ENOTDIR: i32 = 20
+pub const EISDIR: i32 = 21
+pub const EINVAL: i32 = 22
+pub const ENFILE: i32 = 23
+pub const EMFILE: i32 = 24
+pub const ENOTTY: i32 = 25
+pub const EFBIG: i32 = 27
+pub const ENOSPC: i32 = 28
+pub const ESPIPE: i32 = 29
+pub const EROFS: i32 = 30
+pub const EMLINK: i32 = 31
+pub const EPIPE: i32 = 32
+pub const EDOM: i32 = 33
+pub const ERANGE: i32 = 34
+
+@cfg(os = "macos")
+pub const EDEADLK: i32 = 11
+@cfg(os = "macos")
+pub const EAGAIN: i32 = 35
+@cfg(os = "macos")
+pub const EWOULDBLOCK: i32 = 35
+@cfg(os = "macos")
+pub const EINPROGRESS: i32 = 36
+@cfg(os = "macos")
+pub const EALREADY: i32 = 37
+@cfg(os = "macos")
+pub const ENOTSOCK: i32 = 38
+@cfg(os = "macos")
+pub const EDESTADDRREQ: i32 = 39
+@cfg(os = "macos")
+pub const EMSGSIZE: i32 = 40
+@cfg(os = "macos")
+pub const EPROTOTYPE: i32 = 41
+@cfg(os = "macos")
+pub const ENOPROTOOPT: i32 = 42
+@cfg(os = "macos")
+pub const EPROTONOSUPPORT: i32 = 43
+@cfg(os = "macos")
+pub const ENOTSUP: i32 = 45
+@cfg(os = "macos")
+pub const EAFNOSUPPORT: i32 = 47
+@cfg(os = "macos")
+pub const EADDRINUSE: i32 = 48
+@cfg(os = "macos")
+pub const EADDRNOTAVAIL: i32 = 49
+@cfg(os = "macos")
+pub const ENETDOWN: i32 = 50
+@cfg(os = "macos")
+pub const ENETUNREACH: i32 = 51
+@cfg(os = "macos")
+pub const ENETRESET: i32 = 52
+@cfg(os = "macos")
+pub const ECONNABORTED: i32 = 53
+@cfg(os = "macos")
+pub const ECONNRESET: i32 = 54
+@cfg(os = "macos")
+pub const ENOBUFS: i32 = 55
+@cfg(os = "macos")
+pub const EISCONN: i32 = 56
+@cfg(os = "macos")
+pub const ENOTCONN: i32 = 57
+@cfg(os = "macos")
+pub const ETIMEDOUT: i32 = 60
+@cfg(os = "macos")
+pub const ECONNREFUSED: i32 = 61
+@cfg(os = "macos")
+pub const ELOOP: i32 = 62
+@cfg(os = "macos")
+pub const ENAMETOOLONG: i32 = 63
+@cfg(os = "macos")
+pub const EHOSTUNREACH: i32 = 65
+@cfg(os = "macos")
+pub const ENOTEMPTY: i32 = 66
+@cfg(os = "macos")
+pub const ENOLCK: i32 = 77
+@cfg(os = "macos")
+pub const ENOSYS: i32 = 78
+@cfg(os = "macos")
+pub const EOVERFLOW: i32 = 84
+@cfg(os = "macos")
+pub const ECANCELED: i32 = 89
+@cfg(os = "macos")
+pub const ENOMSG: i32 = 91
+@cfg(os = "macos")
+pub const EILSEQ: i32 = 92
+@cfg(os = "macos")
+pub const EOPNOTSUPP: i32 = 102
+
+@cfg(os = "linux")
+pub const EAGAIN: i32 = 11
+@cfg(os = "linux")
+pub const EWOULDBLOCK: i32 = 11
+@cfg(os = "linux")
+pub const EDEADLK: i32 = 35
+@cfg(os = "linux")
+pub const ENAMETOOLONG: i32 = 36
+@cfg(os = "linux")
+pub const ENOLCK: i32 = 37
+@cfg(os = "linux")
+pub const ENOSYS: i32 = 38
+@cfg(os = "linux")
+pub const ENOTEMPTY: i32 = 39
+@cfg(os = "linux")
+pub const ELOOP: i32 = 40
+@cfg(os = "linux")
+pub const ENOMSG: i32 = 42
+@cfg(os = "linux")
+pub const EOVERFLOW: i32 = 75
+@cfg(os = "linux")
+pub const EILSEQ: i32 = 84
+@cfg(os = "linux")
+pub const ENOTSOCK: i32 = 88
+@cfg(os = "linux")
+pub const EDESTADDRREQ: i32 = 89
+@cfg(os = "linux")
+pub const EMSGSIZE: i32 = 90
+@cfg(os = "linux")
+pub const EPROTOTYPE: i32 = 91
+@cfg(os = "linux")
+pub const ENOPROTOOPT: i32 = 92
+@cfg(os = "linux")
+pub const EPROTONOSUPPORT: i32 = 93
+@cfg(os = "linux")
+pub const EOPNOTSUPP: i32 = 95
+@cfg(os = "linux")
+pub const ENOTSUP: i32 = 95
+@cfg(os = "linux")
+pub const EAFNOSUPPORT: i32 = 97
+@cfg(os = "linux")
+pub const EADDRINUSE: i32 = 98
+@cfg(os = "linux")
+pub const EADDRNOTAVAIL: i32 = 99
+@cfg(os = "linux")
+pub const ENETDOWN: i32 = 100
+@cfg(os = "linux")
+pub const ENETUNREACH: i32 = 101
+@cfg(os = "linux")
+pub const ENETRESET: i32 = 102
+@cfg(os = "linux")
+pub const ECONNABORTED: i32 = 103
+@cfg(os = "linux")
+pub const ECONNRESET: i32 = 104
+@cfg(os = "linux")
+pub const ENOBUFS: i32 = 105
+@cfg(os = "linux")
+pub const EISCONN: i32 = 106
+@cfg(os = "linux")
+pub const ENOTCONN: i32 = 107
+@cfg(os = "linux")
+pub const ETIMEDOUT: i32 = 110
+@cfg(os = "linux")
+pub const ECONNREFUSED: i32 = 111
+@cfg(os = "linux")
+pub const EHOSTUNREACH: i32 = 113
+@cfg(os = "linux")
+pub const EALREADY: i32 = 114
+@cfg(os = "linux")
+pub const EINPROGRESS: i32 = 115
+@cfg(os = "linux")
+pub const ECANCELED: i32 = 125
+
+// ============================================================================
+// Platform-specific open(2) flags
+// ============================================================================
+
+pub const O_RDONLY: i32 = 0x0
+pub const O_WRONLY: i32 = 0x1
+pub const O_RDWR: i32 = 0x2
+
+@cfg(os = "macos")
+pub const O_NONBLOCK: i32 = 0x4
+@cfg(os = "macos")
+pub const O_APPEND: i32 = 0x8
+@cfg(os = "macos")
+pub const O_NOFOLLOW: i32 = 0x100
+@cfg(os = "macos")
+pub const O_CREAT: i32 = 0x200
+@cfg(os = "macos")
+pub const O_TRUNC: i32 = 0x400
+@cfg(os = "macos")
+pub const O_EXCL: i32 = 0x800
+@cfg(os = "macos")
+pub const O_NOCTTY: i32 = 0x20000
+@cfg(os = "macos")
+pub const O_DIRECTORY: i32 = 0x100000
+@cfg(os = "macos")
+pub const O_CLOEXEC: i32 = 0x1000000
+
+@cfg(os = "linux")
+pub const O_CREAT: i32 = 0x40
+@cfg(os = "linux")
+pub const O_EXCL: i32 = 0x80
+@cfg(os = "linux")
+pub const O_NOCTTY: i32 = 0x100
+@cfg(os = "linux")
+pub const O_TRUNC: i32 = 0x200
+@cfg(os = "linux")
+pub const O_APPEND: i32 = 0x400
+@cfg(os = "linux")
+pub const O_NONBLOCK: i32 = 0x800
+@cfg(os = "linux")
+pub const O_CLOEXEC: i32 = 0x80000
+
+@cfg(all(os = "linux", arch = "arm64"))
+pub const O_DIRECTORY: i32 = 0x4000
+@cfg(all(os = "linux", arch = "arm64"))
+pub const O_NOFOLLOW: i32 = 0x8000
+
+@cfg(all(os = "linux", arch = "x86_64"))
+pub const O_DIRECTORY: i32 = 0x10000
+@cfg(all(os = "linux", arch = "x86_64"))
+pub const O_NOFOLLOW: i32 = 0x20000
+
+// ============================================================================
+// Platform-specific mmap(2) flags
+// ============================================================================
+
+pub const MAP_SHARED: i32 = 0x1
+pub const MAP_PRIVATE: i32 = 0x2
+pub const MAP_FIXED: i32 = 0x10
+
+@cfg(os = "macos")
+pub const MAP_ANON: i32 = 0x1000
+@cfg(os = "macos")
+pub const MAP_ANONYMOUS: i32 = 0x1000
+
+@cfg(os = "linux")
+pub const MAP_ANON: i32 = 0x20
+@cfg(os = "linux")
+pub const MAP_ANONYMOUS: i32 = 0x20
+
+// ============================================================================
+// Platform-specific clock IDs
+// ============================================================================
+
+pub const CLOCK_REALTIME: i32 = 0
+
+@cfg(os = "macos")
+pub const CLOCK_MONOTONIC: i32 = 6
+
+@cfg(os = "linux")
+pub const CLOCK_MONOTONIC: i32 = 1
+
+// ============================================================================
+// Platform-specific signal numbers
+// ============================================================================
+
+pub const SIGHUP: i32 = 1
+pub const SIGINT: i32 = 2
+pub const SIGQUIT: i32 = 3
+pub const SIGILL: i32 = 4
+pub const SIGTRAP: i32 = 5
+pub const SIGABRT: i32 = 6
+pub const SIGFPE: i32 = 8
+pub const SIGKILL: i32 = 9
+pub const SIGSEGV: i32 = 11
+pub const SIGPIPE: i32 = 13
+pub const SIGALRM: i32 = 14
+pub const SIGTERM: i32 = 15
+
+@cfg(os = "macos")
+pub const SIGBUS: i32 = 10
+@cfg(os = "macos")
+pub const SIGSYS: i32 = 12
+@cfg(os = "macos")
+pub const SIGURG: i32 = 16
+@cfg(os = "macos")
+pub const SIGSTOP: i32 = 17
+@cfg(os = "macos")
+pub const SIGTSTP: i32 = 18
+@cfg(os = "macos")
+pub const SIGCONT: i32 = 19
+@cfg(os = "macos")
+pub const SIGCHLD: i32 = 20
+@cfg(os = "macos")
+pub const SIGTTIN: i32 = 21
+@cfg(os = "macos")
+pub const SIGTTOU: i32 = 22
+@cfg(os = "macos")
+pub const SIGIO: i32 = 23
+@cfg(os = "macos")
+pub const SIGXCPU: i32 = 24
+@cfg(os = "macos")
+pub const SIGXFSZ: i32 = 25
+@cfg(os = "macos")
+pub const SIGVTALRM: i32 = 26
+@cfg(os = "macos")
+pub const SIGPROF: i32 = 27
+@cfg(os = "macos")
+pub const SIGWINCH: i32 = 28
+@cfg(os = "macos")
+pub const SIGUSR1: i32 = 30
+@cfg(os = "macos")
+pub const SIGUSR2: i32 = 31
+
+@cfg(os = "linux")
+pub const SIGBUS: i32 = 7
+@cfg(os = "linux")
+pub const SIGUSR1: i32 = 10
+@cfg(os = "linux")
+pub const SIGUSR2: i32 = 12
+@cfg(os = "linux")
+pub const SIGCHLD: i32 = 17
+@cfg(os = "linux")
+pub const SIGCONT: i32 = 18
+@cfg(os = "linux")
+pub const SIGSTOP: i32 = 19
+@cfg(os = "linux")
+pub const SIGTSTP: i32 = 20
+@cfg(os = "linux")
+pub const SIGTTIN: i32 = 21
+@cfg(os = "linux")
+pub const SIGTTOU: i32 = 22
+@cfg(os = "linux")
+pub const SIGURG: i32 = 23
+@cfg(os = "linux")
+pub const SIGXCPU: i32 = 24
+@cfg(os = "linux")
+pub const SIGXFSZ: i32 = 25
+@cfg(os = "linux")
+pub const SIGVTALRM: i32 = 26
+@cfg(os = "linux")
+pub const SIGPROF: i32 = 27
+@cfg(os = "linux")
+pub const SIGWINCH: i32 = 28
+@cfg(os = "linux")
+pub const SIGIO: i32 = 29
+@cfg(os = "linux")
+pub const SIGSYS: i32 = 31

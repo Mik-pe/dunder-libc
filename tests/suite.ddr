@@ -1,0 +1,155 @@
+capability unsafe
+
+import std.ffi as ffi
+import ..src.lib as dlibc
+import ..src.types as ty
+import ..src.errno as err
+import ..src.os.mod as os
+
+@test fn foundation_errno_roundtrip() {
+    err.dlibc_set_errno(0)
+    assert(err.dlibc_get_errno() == 0)
+    err.dlibc_set_errno(ty.ENOENT)
+    assert(err.dlibc_get_errno() == ty.ENOENT)
+    p := err.dlibc_errno_ptr()
+    assert(!p.is_null())
+    unsafe {
+        assert(p.read() == ty.ENOENT)
+        p.write(ty.EINVAL)
+        assert(err.dlibc_get_errno() == ty.EINVAL)
+        msg := err.dlibc_strerror_ptr(ty.EINVAL)
+        assert(!msg.is_null())
+        assert(msg.read() == b'I')
+    }
+    err.dlibc_set_errno(0)
+}
+
+@test fn foundation_os_basic() {
+    unsafe {
+        pid := os.os_getpid()
+        assert(pid > 0)
+
+        mut ts := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+        assert(os.os_clock_gettime(ty.CLOCK_MONOTONIC, addr_of(&mut ts)) == 0)
+        assert(ts.tv_sec >= 0)
+
+        mut tv := ffi.zeroed<ty.Timeval>()
+        assert(os.os_gettimeofday(addr_of(&mut tv), ffi.null_mut<u8>()) == 0)
+        assert(tv.tv_sec > 0)
+
+        mut fds: [i32; 2] = [0; 2]
+        assert(os.os_pipe(addr_of(&mut fds[0])) == 0)
+        msg := c"ok"
+        wn := os.os_write(fds[1], msg.as_ptr().cast<u8>(), usize(2))
+        assert(wn == isize(2))
+        mut buf: [u8; 4] = [0; 4]
+        rn := os.os_read(fds[0], addr_of(&mut buf[0]), usize(4))
+        assert(rn == isize(2))
+        assert(buf[0] == b'o' && buf[1] == b'k')
+        assert(os.os_close(fds[0]) == 0)
+        assert(os.os_close(fds[1]) == 0)
+
+        null_p: *mut u8 = ffi.null_mut<u8>()
+        page := os.os_mmap(null_p, usize(4096), ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
+        assert(page.addr() != ty.MAP_FAILED_ADDR)
+        page.write(42)
+        assert(page.read() == 42)
+        assert(os.os_munmap(page, usize(4096)) == 0)
+
+        mut st := ty.DlibcStat {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: 0,
+            st_nlink: 0,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: 0,
+            st_blksize: 0,
+            st_blocks: 0,
+            st_atim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+            st_mtim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+            st_ctim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        }
+        assert(os.os_stat(c"/".as_ptr().cast<u8>(), addr_of(&mut st)) == 0)
+        assert(st.st_mode.bit_and(ty.S_IFMT) == ty.S_IFDIR)
+
+        mut rnd: [u8; 16] = [0; 16]
+        assert(os.os_getrandom(addr_of(&mut rnd[0]), usize(16), u32(0)) == isize(16))
+        assert(os.os_thread_id() != u64(0))
+        assert(!os.os_environ().is_null())
+
+        // Verify directory iteration on "/"
+        dirp := os.os_open_dir(c"/".as_ptr().cast<u8>())
+        assert(!dirp.is_null())
+        mut ent := ffi.zeroed<ty.DlibcDirent>()
+        rc := os.os_read_dir(dirp, addr_of(&mut ent))
+        assert(rc == 1)
+        assert(ent.d_name[0] != 0)
+        assert(os.os_close_dir(dirp) == 0)
+
+        // Verify variadic open(O_CREAT), write, lseek, read, fstat, unlink
+        tmp_path := c"/tmp/dunder_libc_foundation_test".as_ptr().cast<u8>()
+        fd := os.os_open(tmp_path, ty.O_CREAT.bit_or(ty.O_RDWR).bit_or(ty.O_TRUNC), u32(0x180))
+        assert(fd >= 0)
+        assert(os.os_write(fd, c"abc".as_ptr().cast<u8>(), usize(3)) == isize(3))
+        assert(os.os_lseek(fd, 0, ty.SEEK_SET) == 0)
+        mut rbuf: [u8; 4] = [0; 4]
+        assert(os.os_read(fd, addr_of(&mut rbuf[0]), usize(4)) == isize(3))
+        assert(rbuf[0] == b'a' && rbuf[1] == b'b' && rbuf[2] == b'c')
+        mut fst := ffi.zeroed<ty.DlibcStat>()
+        assert(os.os_fstat(fd, addr_of(&mut fst)) == 0)
+        assert(fst.st_size == 3)
+        assert(fst.st_mode.bit_and(ty.S_IFMT) == ty.S_IFREG)
+        assert(fst.st_mode.bit_and(u32(0x1ff)) != u32(0))
+        assert(os.os_close(fd) == 0)
+        assert(os.os_unlink(tmp_path) == 0)
+
+        // Verify fcntl(F_GETFD) and error errno on bad fd
+        err.dlibc_set_errno(0)
+        assert(os.os_fcntl(-1, ty.F_GETFD, 0) == -1)
+        assert(err.dlibc_get_errno() == ty.EBADF)
+    }
+}
+
+@test fn foundation_struct_sizes() {
+    assert(size_of(ty.DlibcVaVal) == usize(16))
+    assert(size_of(ty.Timespec) == usize(16))
+    assert(size_of(ty.Timeval) == usize(16))
+    assert(size_of(ty.Tm) == usize(56))
+    assert(size_of(ty.Lconv) == usize(96))
+    assert(size_of(ty.Pollfd) == usize(8))
+    assert(size_of(ty.Iovec) == usize(16))
+    assert(size_of(ty.DlibcFile) == usize(128))
+}
+
+@test fn integration_cross_module_smoke() {
+    unsafe {
+        // string + alloc + stdlib
+        s := c"dunder-libc".as_ptr().cast<u8>()
+        assert(dlibc.cstr.dlibc_strlen(s) == usize(11))
+        dup := dlibc.stdlib.dlibc_strdup(s)
+        assert(!dup.is_null())
+        assert(dlibc.cstr.dlibc_strcmp(dup.cast_const(), s) == 0)
+        dlibc.alloc.dlibc_free(dup)
+
+        // math + complex
+        assert(dlibc.math.dlibc_fabs(dlibc.math.dlibc_sin(0.0)) == 0.0)
+        z := dlibc.complex.c_cexp(dlibc.complex.DlibcComplex { re: 0.0, im: 0.0 })
+        assert(z.re == 1.0 && z.im == 0.0)
+
+        // time + regex + stdio
+        mut t: i64 = 0
+        mut g := ffi.zeroed<ty.Tm>()
+        _ := dlibc.time.dlibc_gmtime_r(addr_of(&t), addr_of(&mut g))
+        mut buf: [u8; 32] = [0; 32]
+        assert(dlibc.time.dlibc_strftime(addr_of_mut(buf[0]), usize(32), c"%F".as_ptr().cast<u8>(), addr_of(&g)) == usize(10))
+        mut rx := ffi.zeroed<dlibc.regex.DlibcRegexT>()
+        assert(dlibc.regex.dlibc_regcomp(addr_of_mut(rx), c"^1970-01-01$".as_ptr().cast<u8>(), dlibc.regex.REG_EXTENDED) == 0)
+        assert(dlibc.regex.dlibc_regexec(addr_of(&rx), addr_of(&buf[0]), usize(0), ffi.null_mut<dlibc.regex.DlibcRegmatchT>(), 0) == 0)
+        dlibc.regex.dlibc_regfree(addr_of_mut(rx))
+
+        out := dlibc.stdio.dlibc_stdout()
+        assert(!out.is_null())
+    }
+}

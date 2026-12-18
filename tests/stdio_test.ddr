@@ -1,0 +1,754 @@
+capability unsafe
+
+import std.ffi as ffi
+import ..src.types as ty
+import ..src.os.mod as os
+import ..src.alloc as alloc
+import ..src.stdio as stdio
+import ..src.printf as fmt
+import ..src.scanf as scn
+
+// =============================================================================
+// Mock C varargs feeder for Dunder tests
+// =============================================================================
+
+@repr(C)
+struct MockVa {
+    vals: [ty.DlibcVaVal; 32],
+    idx: i32,
+    count: i32,
+}
+
+fn mock_va_new() -> MockVa {
+    MockVa {
+        vals: [ty.DlibcVaVal { bits: u64(0), kind: u32(0), pad: u32(0) }; 32],
+        idx: 0,
+        count: 0,
+    }
+}
+
+fn va_push(va: &mut MockVa, bits: u64, kind: u32) {
+    va.vals[va.count] = ty.DlibcVaVal { bits: bits, kind: kind, pad: u32(0) }
+    va.count = va.count.wrapping_add(1)
+}
+
+fn va_i32(va: &mut MockVa, v: i32) {
+    va_push(va, i64(v).cast_unsigned(), ty.DLIBC_VA_I32)
+}
+
+fn va_u32(va: &mut MockVa, v: u32) {
+    va_push(va, u64(v), ty.DLIBC_VA_U32)
+}
+
+fn va_i64(va: &mut MockVa, v: i64) {
+    va_push(va, v.cast_unsigned(), ty.DLIBC_VA_I64)
+}
+
+fn va_u64(va: &mut MockVa, v: u64) {
+    va_push(va, v, ty.DLIBC_VA_U64)
+}
+
+fn va_isize(va: &mut MockVa, v: isize) {
+    va_push(va, i64(v.cast_signed()).cast_unsigned(), ty.DLIBC_VA_ISIZE)
+}
+
+fn va_usize(va: &mut MockVa, v: usize) {
+    va_push(va, u64(v), ty.DLIBC_VA_USIZE)
+}
+
+fn va_f64(va: &mut MockVa, v: f64) {
+    va_push(va, v.to_u64_bits(), ty.DLIBC_VA_F64)
+}
+
+fn va_ldbl(va: &mut MockVa, v: f64) {
+    va_push(va, v.to_u64_bits(), ty.DLIBC_VA_LONG_DBL)
+}
+
+unsafe fn va_cstr(va: &mut MockVa, s: *const u8) {
+    va_push(va, u64(s.addr()), ty.DLIBC_VA_CHAR_PTR)
+}
+
+unsafe fn va_ptr(va: &mut MockVa, p: *mut u8) {
+    va_push(va, u64(p.addr()), ty.DLIBC_VA_PTR)
+}
+
+extern "C" fn mock_va_next(raw_ctx: *mut u8, kind: u32, out: *mut ty.DlibcVaVal) {
+    unsafe {
+        va := raw_ctx.cast<MockVa>()
+        assert(va.idx < va.count)
+        item := va.vals[va.idx]
+        va.idx = va.idx.wrapping_add(1)
+        assert(item.kind == kind)
+        out.write(item)
+    }
+}
+
+unsafe fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    mut i: usize = 0
+    while true {
+        ca := a.add(i).read()
+        cb := b.add(i).read()
+        if ca != cb {
+            return false
+        }
+        if ca == 0 {
+            return true
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    false
+}
+
+unsafe fn cstr_len(s: *const u8) -> usize {
+    mut i: usize = 0
+    while s.add(i).read() != 0 {
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+unsafe fn check_fmt(pattern: *const u8, va: &mut MockVa, expected: *const u8) {
+    mut buf: [u8; 512] = [0; 512]
+    n := fmt.dlibc_vsnprintf_va(
+        addr_of_mut(buf[0]),
+        usize(512),
+        pattern,
+        mock_va_next,
+        addr_of_mut(* va).cast<u8>(),
+    )
+    exp_len := i32(cstr_len(expected))
+    assert(n == exp_len)
+    assert(cstr_eq(addr_of(&buf[0]), expected))
+}
+
+unsafe fn check_fmt_big(pattern: *const u8, va: &mut MockVa, expected: *const u8) {
+    mut buf: [u8; 2048] = [0; 2048]
+    n := fmt.dlibc_vsnprintf_va(
+        addr_of_mut(buf[0]),
+        usize(2048),
+        pattern,
+        mock_va_next,
+        addr_of_mut(* va).cast<u8>(),
+    )
+    exp_len := i32(cstr_len(expected))
+    assert(n == exp_len)
+    assert(cstr_eq(addr_of(&buf[0]), expected))
+}
+
+// =============================================================================
+// printf tests
+// =============================================================================
+
+@test fn printf_integers_flags_width_prec() {
+    unsafe {
+        mut va := mock_va_new()
+        check_fmt(c"hello %% world".as_ptr().cast<u8>(), &mut va, c"hello % world".as_ptr().cast<u8>())
+
+        va = mock_va_new()
+        va_i32(&mut va, 42)
+        va_i32(&mut va, -42)
+        va_i32(&mut va, 0)
+        check_fmt(c"%d %d %d".as_ptr().cast<u8>(), &mut va, c"42 -42 0".as_ptr().cast<u8>())
+
+        va = mock_va_new()
+        va_i32(&mut va, 7)
+        va_i32(&mut va, 7)
+        va_i32(&mut va, -7)
+        va_i32(&mut va, 7)
+        va_i32(&mut va, 7)
+        check_fmt(c"%+d % d %+d %05d %-5d|".as_ptr().cast<u8>(), &mut va, c"+7  7 -7 00007 7    |".as_ptr().cast<u8>())
+
+        // Zero flag suppressed by precision and by '-'
+        va = mock_va_new()
+        va_i32(&mut va, 42)
+        va_i32(&mut va, 42)
+        va_i32(&mut va, -42)
+        va_i32(&mut va, 0)
+        check_fmt(c"%05.3d|%-05d|%05d|%.0d|".as_ptr().cast<u8>(), &mut va, c"  042|42   |-0042||".as_ptr().cast<u8>())
+
+        // Dynamic width & precision including negatives
+        va = mock_va_new()
+        va_i32(&mut va, -6)
+        va_i32(&mut va, 12)
+        va_i32(&mut va, 5)
+        va_i32(&mut va, 3)
+        va_i32(&mut va, 9)
+        va_i32(&mut va, -2)
+        va_i32(&mut va, 123)
+        check_fmt(c"%*d|%*.*d|%.*d|".as_ptr().cast<u8>(), &mut va, c"12    |  009|123|".as_ptr().cast<u8>())
+
+        // Bases and '#' alternate form
+        va = mock_va_new()
+        va_u32(&mut va, u32(255))
+        va_u32(&mut va, u32(255))
+        va_u32(&mut va, u32(255))
+        va_u32(&mut va, u32(0))
+        va_u32(&mut va, u32(0))
+        va_u32(&mut va, u32(0))
+        check_fmt(
+            c"%#x %#X %#o %#x %#.0o %#.0x|".as_ptr().cast<u8>(),
+            &mut va,
+            c"0xff 0XFF 0377 0 0 |".as_ptr().cast<u8>(),
+        )
+
+        // Length modifiers: hh, h, l, ll, j, z, t
+        va = mock_va_new()
+        va_i32(&mut va, 300) // hh -> 44
+        va_i32(&mut va, -1) // hh -> -1
+        va_u32(&mut va, u32(0x12345)) // h -> 0x2345
+        va_i64(&mut va, -9223372036854775808)
+        va_u64(&mut va, u64(0xffffffffffffffff))
+        va_usize(&mut va, usize(1234567))
+        va_isize(&mut va, isize(-98765))
+        check_fmt(
+            c"%hhd %hhd %#hx %lld %llu %zu %td".as_ptr().cast<u8>(),
+            &mut va,
+            c"44 -1 0x2345 -9223372036854775808 18446744073709551615 1234567 -98765".as_ptr().cast<u8>(),
+        )
+    }
+}
+
+@test fn printf_chars_strings_ptrs_n() {
+    unsafe {
+        mut va := mock_va_new()
+        va_i32(&mut va, i32(b'A'))
+        va_i32(&mut va, i32(0x00e9)) // 'é' -> 0xC3 0xA9
+        va_cstr(&mut va, c"hello world".as_ptr().cast<u8>())
+        va_cstr(&mut va, ffi.null_mut<u8>().cast_const())
+        va_cstr(&mut va, ffi.null_mut<u8>().cast_const())
+        va_cstr(&mut va, c"hi".as_ptr().cast<u8>())
+        check_fmt(
+            c"%3c|%lc|%.5s|%s|%.3s|%-4s|".as_ptr().cast<u8>(),
+            &mut va,
+            c"  A|\xc3\xa9|hello|(null)|(nu|hi  |".as_ptr().cast<u8>(),
+        )
+
+        // %p non-null and null
+        mut va2 := mock_va_new()
+        va_ptr(&mut va2, __ffi_from_addr(usize(0x1234ab)))
+        mut buf: [u8; 64] = [0; 64]
+        n := fmt.dlibc_vsnprintf_va(
+            addr_of_mut(buf[0]),
+            usize(64),
+            c"%p".as_ptr().cast<u8>(),
+            mock_va_next,
+            addr_of_mut(va2).cast<u8>(),
+        )
+        assert(n == 8)
+        assert(cstr_eq(addr_of(&buf[0]), c"0x1234ab".as_ptr().cast<u8>()))
+
+        // %n with default, hh, h, l, z
+        mut n_i32: i32 = 0
+        mut n_i8: i8 = 0
+        mut n_i16: i16 = 0
+        mut n_i64: i64 = 0
+        mut n_isz: isize = 0
+        mut va3 := mock_va_new()
+        va_ptr(&mut va3, addr_of_mut(n_i32).cast<u8>())
+        va_ptr(&mut va3, addr_of_mut(n_i8).cast<u8>())
+        va_ptr(&mut va3, addr_of_mut(n_i16).cast<u8>())
+        va_ptr(&mut va3, addr_of_mut(n_i64).cast<u8>())
+        va_ptr(&mut va3, addr_of_mut(n_isz).cast<u8>())
+        check_fmt(c"ab%ncd%hhnef%hngh%lnij%zn".as_ptr().cast<u8>(), &mut va3, c"abcdefghij".as_ptr().cast<u8>())
+        assert(n_i32 == 2)
+        assert(n_i8 == i8(4))
+        assert(n_i16 == i16(6))
+        assert(n_i64 == 8)
+        assert(n_isz == isize(10))
+    }
+}
+
+@test fn printf_floats_exact_and_hexfloat() {
+    unsafe {
+        // Basic, -0.0, round-to-nearest-even ties
+        mut va := mock_va_new()
+        va_f64(&mut va, 0.0)
+        va_f64(&mut va, f64.from_u64_bits(u64(0x8000000000000000)))
+        va_f64(&mut va, 0.5)
+        va_f64(&mut va, 1.5)
+        va_f64(&mut va, 2.5)
+        va_f64(&mut va, 3.5)
+        va_f64(&mut va, -0.5)
+        check_fmt(
+            c"%.1f %.1f %.0f %.0f %.0f %.0f %.0f".as_ptr().cast<u8>(),
+            &mut va,
+            c"0.0 -0.0 0 2 2 4 -0".as_ptr().cast<u8>(),
+        )
+
+        // Carry propagation across digit boundaries
+        va = mock_va_new()
+        va_f64(&mut va, 9.999)
+        va_f64(&mut va, 9.999)
+        va_f64(&mut va, 9999.5)
+        va_f64(&mut va, 9999.5)
+        va_f64(&mut va, 0.1)
+        check_fmt(
+            c"%.2f %.2e %.4g %#.4g %.17g".as_ptr().cast<u8>(),
+            &mut va,
+            c"10.00 1.00e+01 1e+04 1.000e+04 0.10000000000000001".as_ptr().cast<u8>(),
+        )
+
+        // %g threshold at 1e-4 vs 9e-5, zero, %#g, %F/%E/%G
+        va = mock_va_new()
+        va_f64(&mut va, 0.0001)
+        va_f64(&mut va, 0.00009)
+        va_f64(&mut va, 0.0)
+        va_f64(&mut va, 0.0)
+        va_ldbl(&mut va, 1.25)
+        check_fmt(
+            c"%g %g %g %#g %#.2Lf".as_ptr().cast<u8>(),
+            &mut va,
+            c"0.0001 9e-05 0 0.00000 1.25".as_ptr().cast<u8>(),
+        )
+
+        // Inf / NaN (0-flag ignored)
+        va = mock_va_new()
+        va_f64(&mut va, f64.from_u64_bits(u64(0x7ff0000000000000)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0xfff0000000000000)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0x7ff0000000000000)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0x7ff8000000000000)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0x7ff8000000000000)))
+        check_fmt(
+            c"%06f %F %+f %05f %G".as_ptr().cast<u8>(),
+            &mut va,
+            c"   inf -INF +inf   nan NAN".as_ptr().cast<u8>(),
+        )
+
+        // DBL_MAX, DBL_MIN, DBL_TRUE_MIN (exact subnormal!)
+        va = mock_va_new()
+        va_f64(&mut va, f64.from_u64_bits(u64(0x7fefffffffffffff)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0x0010000000000000)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0x0000000000000001)))
+        check_fmt(
+            c"%.17g %.17g %.17g".as_ptr().cast<u8>(),
+            &mut va,
+            c"1.7976931348623157e+308 2.2250738585072014e-308 4.9406564584124654e-324".as_ptr().cast<u8>(),
+        )
+
+        // Hex floats %a / %A (incl. subnormal, rounding, %#a)
+        va = mock_va_new()
+        va_f64(&mut va, 0.0)
+        va_f64(&mut va, f64.from_u64_bits(u64(0x8000000000000000)))
+        va_f64(&mut va, 1.5)
+        va_f64(&mut va, 1.9375)
+        va_f64(&mut va, 1.0)
+        va_f64(&mut va, f64.from_u64_bits(u64(0x0000000000000001)))
+        va_f64(&mut va, f64.from_u64_bits(u64(0x7fefffffffffffff)))
+        check_fmt(
+            c"%a %a %A %.0a %#a %a %a".as_ptr().cast<u8>(),
+            &mut va,
+            c"0x0p+0 -0x0p+0 0X1.8P+0 0x2p+0 0x1.p+0 0x1p-1074 0x1.fffffffffffffp+1023".as_ptr().cast<u8>(),
+        )
+
+        // Exact %.100f of 0.1 (matches IEEE-754 exact binary64 expansion!)
+        va = mock_va_new()
+        va_f64(&mut va, 0.1)
+        check_fmt_big(
+            c"%.100f".as_ptr().cast<u8>(),
+            &mut va,
+            c"0.1000000000000000055511151231257827021181583404541015625000000000000000000000000000000000000000000000".as_ptr().cast<u8>(),
+        )
+    }
+}
+
+@test fn printf_truncation_asprintf_and_dprintf() {
+    unsafe {
+        // Truncation guarantees NUL termination and full untruncated return count.
+        mut buf: [u8; 8] = [b'X'; 8]
+        mut va := mock_va_new()
+        va_cstr(&mut va, c"abcdefghi".as_ptr().cast<u8>())
+        n0 := fmt.dlibc_vsnprintf_va(addr_of_mut(buf[0]), usize(0), c"%s".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>())
+        assert(n0 == 9)
+        assert(buf[0] == b'X')
+
+        va = mock_va_new()
+        va_cstr(&mut va, c"abcdefghi".as_ptr().cast<u8>())
+        n5 := fmt.dlibc_vsnprintf_va(addr_of_mut(buf[0]), usize(5), c"%s".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>())
+        assert(n5 == 9)
+        assert(cstr_eq(addr_of(&buf[0]), c"abcd".as_ptr().cast<u8>()))
+        assert(buf[5] == b'X')
+
+        // vasprintf growing past initial 128-byte buffer
+        mut out_p: *mut u8 = ffi.null_mut<u8>()
+        va = mock_va_new()
+        va_i32(&mut va, 200)
+        va_cstr(&mut va, c"Z".as_ptr().cast<u8>())
+        va_i32(&mut va, 77)
+        na := fmt.dlibc_vasprintf_va(addr_of(&mut out_p), c"%*s:%d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>())
+        assert(na == 203)
+        assert(!out_p.is_null())
+        assert(out_p.add(usize(199)).read() == b'Z')
+        assert(out_p.add(usize(200)).read() == b':')
+        assert(out_p.add(usize(201)).read() == b'7')
+        assert(out_p.add(usize(202)).read() == b'7')
+        assert(out_p.add(usize(203)).read() == 0)
+        alloc.dlibc_free(out_p)
+
+        // vdprintf over pipe
+        mut fds: [i32; 2] = [0; 2]
+        assert(os.os_pipe(addr_of(&mut fds[0])) == 0)
+        va = mock_va_new()
+        va_cstr(&mut va, c"pipe".as_ptr().cast<u8>())
+        va_i32(&mut va, 9)
+        nd := fmt.dlibc_vdprintf_va(fds[1], c"%s=%d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>())
+        assert(nd == 6)
+        assert(os.os_close(fds[1]) == 0)
+        mut rbuf: [u8; 16] = [0; 16]
+        assert(os.os_read(fds[0], addr_of_mut(rbuf[0]), usize(16)) == isize(6))
+        assert(cstr_eq(addr_of(&rbuf[0]), c"pipe=9".as_ptr().cast<u8>()))
+        assert(os.os_close(fds[0]) == 0)
+    }
+}
+
+// =============================================================================
+// scanf tests
+// =============================================================================
+
+@test fn scanf_ints_strings_scansets_suppression() {
+    unsafe {
+        mut a: i32 = 0
+        mut b: i32 = 0
+        mut c: i32 = 0
+        mut u: u32 = 0
+        mut o: u32 = 0
+        mut x: u32 = 0
+        mut va := mock_va_new()
+        va_ptr(&mut va, addr_of_mut(a).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(b).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(c).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(u).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(o).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(x).cast<u8>())
+        rc := scn.dlibc_vsscanf_va(
+            c"  -42 017 0x1a 99 777 DEADbeef".as_ptr().cast<u8>(),
+            c"%d %i %i %u %o %x".as_ptr().cast<u8>(),
+            mock_va_next,
+            addr_of_mut(va).cast<u8>(),
+        )
+        assert(rc == 6)
+        assert(a == -42)
+        assert(b == 15)
+        assert(c == 26)
+        assert(u == u32(99))
+        assert(o == u32(511))
+        assert(x == u32(0xdeadbeef))
+
+        // Width, suppression, %c (no ws skip), %s, %n, %%
+        mut w1: i32 = 0
+        mut w2: i32 = 0
+        mut chs: [u8; 4] = [0; 4]
+        mut word: [u8; 16] = [0; 16]
+        mut pos: i32 = 0
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(w1).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(w2).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(chs[0]))
+        va_ptr(&mut va, addr_of_mut(word[0]))
+        va_ptr(&mut va, addr_of_mut(pos).cast<u8>())
+        rc2 := scn.dlibc_vsscanf_va(
+            c"123456 999 %  x hello".as_ptr().cast<u8>(),
+            c"%3d%3d %*d %%%3c%5s%n".as_ptr().cast<u8>(),
+            mock_va_next,
+            addr_of_mut(va).cast<u8>(),
+        )
+        assert(rc2 == 4)
+        assert(w1 == 123)
+        assert(w2 == 456)
+        assert(chs[0] == b' ' && chs[1] == b' ' && chs[2] == b'x')
+        assert(cstr_eq(addr_of(&word[0]), c"hello".as_ptr().cast<u8>()))
+        assert(pos == 21)
+
+        // Scansets: range, negated, leading ']'
+        mut s1: [u8; 16] = [0; 16]
+        mut s2: [u8; 16] = [0; 16]
+        mut s3: [u8; 16] = [0; 16]
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(s1[0]))
+        va_ptr(&mut va, addr_of_mut(s2[0]))
+        va_ptr(&mut va, addr_of_mut(s3[0]))
+        rc3 := scn.dlibc_vsscanf_va(
+            c"abc,xyz]a]rest".as_ptr().cast<u8>(),
+            c"%[a-z],%[^]]%[]a]".as_ptr().cast<u8>(),
+            mock_va_next,
+            addr_of_mut(va).cast<u8>(),
+        )
+        assert(rc3 == 3)
+        assert(cstr_eq(addr_of(&s1[0]), c"abc".as_ptr().cast<u8>()))
+        assert(cstr_eq(addr_of(&s2[0]), c"xyz".as_ptr().cast<u8>()))
+        assert(cstr_eq(addr_of(&s3[0]), c"]a]".as_ptr().cast<u8>()))
+
+        // Length modifiers hh, h, ll, z, %p
+        mut v_hh: i8 = 0
+        mut v_h: i16 = 0
+        mut v_ll: i64 = 0
+        mut v_z: usize = 0
+        mut v_p: usize = 0
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(v_hh).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(v_h).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(v_ll).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(v_z).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(v_p).cast<u8>())
+        rc4 := scn.dlibc_vsscanf_va(
+            c"-12 32000 -9000000000000 123456 0x10f0".as_ptr().cast<u8>(),
+            c"%hhd %hd %lld %zu %p".as_ptr().cast<u8>(),
+            mock_va_next,
+            addr_of_mut(va).cast<u8>(),
+        )
+        assert(rc4 == 5)
+        assert(v_hh == i8(-12))
+        assert(v_h == i16(32000))
+        assert(v_ll == -9000000000000)
+        assert(v_z == usize(123456))
+        assert(v_p == usize(0x10f0))
+    }
+}
+
+@test fn scanf_floats_eof_and_stream() {
+    unsafe {
+        mut f1: f32 = 0.0
+        mut d1: f64 = 0.0
+        mut d2: f64 = 0.0
+        mut d3: f64 = 0.0
+        mut d4: f64 = 0.0
+        mut va := mock_va_new()
+        va_ptr(&mut va, addr_of_mut(f1).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(d1).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(d2).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(d3).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(d4).cast<u8>())
+        rc := scn.dlibc_vsscanf_va(
+            c"2.5 1.5e-2 0x1.8p+3 -infinity nan(42)".as_ptr().cast<u8>(),
+            c"%f %lf %lf %Lf %lf".as_ptr().cast<u8>(),
+            mock_va_next,
+            addr_of_mut(va).cast<u8>(),
+        )
+        assert(rc == 5)
+        assert(f1 == 2.5)
+        assert(d1 == 0.015)
+        assert(d2 == 12.0)
+        assert(d3.to_u64_bits() == u64(0xfff0000000000000))
+        assert(d4.to_u64_bits().bit_and(u64(0x7ff0000000000000)) == u64(0x7ff0000000000000))
+        assert(d4.to_u64_bits().bit_and(u64(0x000fffffffffffff)) != u64(0))
+
+        // Hex float edge powers (2^63, 2^-63, subnormal 2^-1074)
+        mut p1: f64 = 0.0
+        mut p2: f64 = 0.0
+        mut p3: f64 = 0.0
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(p1).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(p2).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(p3).cast<u8>())
+        assert(
+            scn.dlibc_vsscanf_va(
+                c"0x1p+63 0x1p-63 0x1p-1074".as_ptr().cast<u8>(),
+                c"%lf %lf %lf".as_ptr().cast<u8>(),
+                mock_va_next,
+                addr_of_mut(va).cast<u8>(),
+            ) == 3
+        )
+        assert(p1 == 9223372036854775808.0)
+        assert(p2.to_u64_bits() == u64(0x3c00000000000000))
+        assert(p3.to_u64_bits() == u64(0x0000000000000001))
+
+        // Invalid exponent tail rollback
+        mut ex: f64 = 0.0
+        mut tail: [u8; 8] = [0; 8]
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(ex).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(tail[0]))
+        assert(
+            scn.dlibc_vsscanf_va(
+                c"12ex".as_ptr().cast<u8>(),
+                c"%lf%s".as_ptr().cast<u8>(),
+                mock_va_next,
+                addr_of_mut(va).cast<u8>(),
+            ) == 2
+        )
+        assert(ex == 12.0)
+        assert(cstr_eq(addr_of(&tail[0]), c"ex".as_ptr().cast<u8>()))
+
+        // EOF vs 0 matching failure
+        mut dummy: i32 = 0
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(dummy).cast<u8>())
+        assert(scn.dlibc_vsscanf_va(c"".as_ptr().cast<u8>(), c"%d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>()) == stdio.EOF)
+
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(dummy).cast<u8>())
+        assert(scn.dlibc_vsscanf_va(c"   \t\n".as_ptr().cast<u8>(), c"%d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>()) == stdio.EOF)
+
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(dummy).cast<u8>())
+        assert(scn.dlibc_vsscanf_va(c"abc".as_ptr().cast<u8>(), c"%d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>()) == 0)
+
+        mut d_ok: i32 = 0
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(d_ok).cast<u8>())
+        va_ptr(&mut va, addr_of_mut(dummy).cast<u8>())
+        assert(scn.dlibc_vsscanf_va(c"42 abc".as_ptr().cast<u8>(), c"%d %d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>()) == 1)
+        assert(d_ok == 42)
+
+        // vfscanf over fmemopen
+        src := c"hello 77".as_ptr().cast<u8>()
+        fp := stdio.dlibc_fmemopen(src.cast_mut(), usize(8), c"r".as_ptr().cast<u8>())
+        assert(!fp.is_null())
+        mut word: [u8; 16] = [0; 16]
+        mut num: i32 = 0
+        va = mock_va_new()
+        va_ptr(&mut va, addr_of_mut(word[0]))
+        va_ptr(&mut va, addr_of_mut(num).cast<u8>())
+        assert(scn.dlibc_vfscanf_va(fp, c"%s %d".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>()) == 2)
+        assert(cstr_eq(addr_of(&word[0]), c"hello".as_ptr().cast<u8>()))
+        assert(num == 77)
+        assert(stdio.dlibc_fclose(fp) == 0)
+    }
+}
+
+// =============================================================================
+// stdio tests
+// =============================================================================
+
+@test fn stdio_file_roundtrip_and_ops() {
+    unsafe {
+        // Standard streams
+        assert(!stdio.dlibc_stdin().is_null())
+        assert(!stdio.dlibc_stdout().is_null())
+        assert(!stdio.dlibc_stderr().is_null())
+        assert(stdio.dlibc_fileno(stdio.dlibc_stdin()) == 0)
+        assert(stdio.dlibc_fileno(stdio.dlibc_stdout()) == 1)
+        assert(stdio.dlibc_fileno(stdio.dlibc_stderr()) == 2)
+
+        // Recursive flockfile / ftrylockfile / funlockfile
+        s_err := stdio.dlibc_stderr()
+        assert(stdio.dlibc_ftrylockfile(s_err) == 0)
+        stdio.dlibc_flockfile(s_err)
+        stdio.dlibc_funlockfile(s_err)
+        stdio.dlibc_funlockfile(s_err)
+
+        p1 := c"/tmp/dlibc_stdio_test_a".as_ptr().cast<u8>()
+        p2 := c"/tmp/dlibc_stdio_test_b".as_ptr().cast<u8>()
+        _ := stdio.dlibc_remove(p1)
+        _ := stdio.dlibc_remove(p2)
+
+        fp := stdio.dlibc_fopen(p1, c"w+".as_ptr().cast<u8>())
+        assert(!fp.is_null())
+        msg := c"line1\nline2\n".as_ptr().cast<u8>()
+        assert(stdio.dlibc_fwrite(msg, usize(1), usize(12), fp) == usize(12))
+        assert(stdio.dlibc_fflush(fp) == 0)
+        assert(stdio.dlibc_ftell(fp) == 12)
+
+        // fgetpos / fseek / fread / fsetpos
+        mut fpos: i64 = 0
+        assert(stdio.dlibc_fseek(fp, 6, ty.SEEK_SET) == 0)
+        assert(stdio.dlibc_fgetpos(fp, addr_of(&mut fpos)) == 0)
+        assert(fpos == 6)
+
+        mut buf: [u8; 32] = [0; 32]
+        assert(stdio.dlibc_fread(addr_of_mut(buf[0]), usize(1), usize(6), fp) == usize(6))
+        buf[6] = 0
+        assert(cstr_eq(addr_of(&buf[0]), c"line2\n".as_ptr().cast<u8>()))
+
+        // EOF & ungetc clearing EOF
+        assert(stdio.dlibc_fgetc(fp) == stdio.EOF)
+        assert(stdio.dlibc_feof(fp) == 1)
+        assert(stdio.dlibc_ungetc(i32(b'Q'), fp) == i32(b'Q'))
+        assert(stdio.dlibc_feof(fp) == 0)
+        assert(stdio.dlibc_fgetc(fp) == i32(b'Q'))
+
+        // rewind + fgets
+        stdio.dlibc_rewind(fp)
+        assert(stdio.dlibc_feof(fp) == 0)
+        assert(stdio.dlibc_ferror(fp) == 0)
+        assert(!stdio.dlibc_fgets(addr_of_mut(buf[0]), 32, fp).is_null())
+        assert(cstr_eq(addr_of(&buf[0]), c"line1\n".as_ptr().cast<u8>()))
+
+        // fsetpos back to line2 + fprintf
+        assert(stdio.dlibc_fsetpos(fp, addr_of(&fpos)) == 0)
+        assert(!stdio.dlibc_fgets(addr_of_mut(buf[0]), 32, fp).is_null())
+        assert(cstr_eq(addr_of(&buf[0]), c"line2\n".as_ptr().cast<u8>()))
+        assert(stdio.dlibc_fseek(fp, 0, ty.SEEK_END) == 0)
+        mut va := mock_va_new()
+        va_i32(&mut va, 3)
+        assert(fmt.dlibc_vfprintf_va(fp, c"line%d\n".as_ptr().cast<u8>(), mock_va_next, addr_of_mut(va).cast<u8>()) == 6)
+        assert(stdio.dlibc_fflush(ffi.null_mut<u8>().cast<ty.DlibcFile>()) == 0)
+        assert(stdio.dlibc_fclose(fp) == 0)
+
+        // rename + reopen for getline (> 128 bytes growth check)
+        assert(stdio.dlibc_rename(p1, p2) == 0)
+        fp2 := stdio.dlibc_fopen(p2, c"r+".as_ptr().cast<u8>())
+        assert(!fp2.is_null())
+        assert(stdio.dlibc_fseek(fp2, 0, ty.SEEK_END) == 0)
+        mut long_line: [u8; 201] = [b'L'; 201]
+        long_line[200] = b'\n'
+        assert(stdio.dlibc_fwrite(addr_of(&long_line[0]), usize(1), usize(201), fp2) == usize(201))
+        stdio.dlibc_rewind(fp2)
+
+        mut lptr: *mut u8 = ffi.null_mut<u8>()
+        mut lcap: usize = 0
+        assert(stdio.dlibc_getline(addr_of(&mut lptr), addr_of(&mut lcap), fp2) == isize(6))
+        assert(cstr_eq(lptr.cast_const(), c"line1\n".as_ptr().cast<u8>()))
+        assert(stdio.dlibc_getline(addr_of(&mut lptr), addr_of(&mut lcap), fp2) == isize(6))
+        assert(stdio.dlibc_getline(addr_of(&mut lptr), addr_of(&mut lcap), fp2) == isize(6))
+        assert(stdio.dlibc_getline(addr_of(&mut lptr), addr_of(&mut lcap), fp2) == isize(201))
+        assert(lcap >= usize(202))
+        assert(lptr.add(usize(0)).read() == b'L')
+        assert(lptr.add(usize(199)).read() == b'L')
+        assert(lptr.add(usize(200)).read() == b'\n')
+        assert(lptr.add(usize(201)).read() == 0)
+        assert(stdio.dlibc_getline(addr_of(&mut lptr), addr_of(&mut lcap), fp2) == isize(-1))
+        alloc.dlibc_free(lptr)
+        assert(stdio.dlibc_fclose(fp2) == 0)
+        assert(stdio.dlibc_remove(p2) == 0)
+    }
+}
+
+@test fn stdio_tmpfile_memstream_and_fdopen() {
+    unsafe {
+        // tmpfile
+        tf := stdio.dlibc_tmpfile()
+        assert(!tf.is_null())
+        assert(stdio.dlibc_fputs(c"temp-data".as_ptr().cast<u8>(), tf) == 0)
+        assert(stdio.dlibc_fseek(tf, 0, ty.SEEK_SET) == 0)
+        mut tbuf: [u8; 16] = [0; 16]
+        assert(stdio.dlibc_fread(addr_of_mut(tbuf[0]), usize(1), usize(9), tf) == usize(9))
+        assert(cstr_eq(addr_of(&tbuf[0]), c"temp-data".as_ptr().cast<u8>()))
+        assert(stdio.dlibc_fclose(tf) == 0)
+
+        // tmpnam
+        mut tn: [u8; 32] = [0; 32]
+        rp := stdio.dlibc_tmpnam(addr_of_mut(tn[0]))
+        assert(rp.addr() == addr_of_mut(tn[0]).addr())
+        assert(cstr_len(addr_of(&tn[0])) > usize(14))
+
+        // open_memstream (grows past initial 256 bytes)
+        mut mptr: *mut u8 = ffi.null_mut<u8>()
+        mut msz: usize = 0
+        ms := stdio.dlibc_open_memstream(addr_of(&mut mptr), addr_of(&mut msz))
+        assert(!ms.is_null())
+        mut chunk: [u8; 300] = [b'M'; 300]
+        assert(stdio.dlibc_fwrite(addr_of(&chunk[0]), usize(1), usize(300), ms) == usize(300))
+        assert(stdio.dlibc_fclose(ms) == 0)
+        assert(msz == usize(300))
+        assert(!mptr.is_null())
+        assert(mptr.read() == b'M')
+        assert(mptr.add(usize(299)).read() == b'M')
+        assert(mptr.add(usize(300)).read() == 0)
+        alloc.dlibc_free(mptr)
+
+        // fdopen over pipe with custom setvbuf
+        mut fds: [i32; 2] = [0; 2]
+        assert(os.os_pipe(addr_of(&mut fds[0])) == 0)
+        fw := stdio.dlibc_fdopen(fds[1], c"w".as_ptr().cast<u8>())
+        fr := stdio.dlibc_fdopen(fds[0], c"r".as_ptr().cast<u8>())
+        assert(!fw.is_null() && !fr.is_null())
+        mut cbuf: [u8; 64] = [0; 64]
+        assert(stdio.dlibc_setvbuf(fw, addr_of_mut(cbuf[0]), stdio._IOLBF, usize(64)) == 0)
+        assert(stdio.dlibc_fputs(c"hello\n".as_ptr().cast<u8>(), fw) == 0)
+        mut rbuf: [u8; 16] = [0; 16]
+        assert(!stdio.dlibc_fgets(addr_of_mut(rbuf[0]), 16, fr).is_null())
+        assert(cstr_eq(addr_of(&rbuf[0]), c"hello\n".as_ptr().cast<u8>()))
+        assert(stdio.dlibc_fclose(fw) == 0)
+        assert(stdio.dlibc_fclose(fr) == 0)
+    }
+}

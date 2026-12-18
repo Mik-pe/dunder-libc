@@ -1,0 +1,823 @@
+capability unsafe
+
+import std.ffi as ffi
+import .types as ty
+import .os.mod as os
+
+// C11 & POSIX <time.h> implementation using Howard Hinnant's exact civil-date algorithms.
+// Zero Dunder heap allocations.
+
+pub const CLOCKS_PER_SEC: i64 = 1000000
+pub const TIME_UTC: i32 = 1
+
+@cfg(os = "macos")
+@link("c")
+extern "C" {
+    @link_name("localtime_r")
+    fn c_localtime_r(timep: *const i64, result: *mut ty.Tm) -> *mut ty.Tm
+    @link_name("mktime")
+    fn c_mktime(tm: *mut ty.Tm) -> i64
+    @link_name("tzset")
+    fn c_tzset()
+}
+
+static mut GMTIME_BUF: ty.Tm = ffi.zeroed<ty.Tm>()
+static mut LOCALTIME_BUF: ty.Tm = ffi.zeroed<ty.Tm>()
+
+static mut ASCTIME_BUF: [u8; 32] = [0; 32]
+
+// Euclidean floor division by positive d.
+@no_alloc
+fn floor_div(n: i64, d: i64) -> i64 {
+    mut q := n / d
+    r := n % d
+    if r < 0 {
+        q = q.wrapping_sub(1)
+    }
+    q
+}
+
+@no_alloc
+fn floor_mod(n: i64, d: i64) -> i64 {
+    mut r := n % d
+    if r < 0 {
+        r = r.wrapping_add(d)
+    }
+    r
+}
+
+@no_alloc
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+// Howard Hinnant: days since 1970-01-01 from proleptic Gregorian (y, m in 1..=12, d in 1..=31).
+@no_alloc
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    mut y := year
+    if month <= 2 {
+        y = y.wrapping_sub(1)
+    }
+    era := floor_div(y, 400)
+    yoe := y.wrapping_sub(era.wrapping_mul(400))
+    m_adj := if month > 2 { month.wrapping_sub(3) } else { month.wrapping_add(9) }
+    doy := (m_adj.wrapping_mul(153).wrapping_add(2)) / 5 + day.wrapping_sub(1)
+    doe := yoe.wrapping_mul(365).wrapping_add(yoe / 4).wrapping_sub(yoe / 100).wrapping_add(doy)
+    era.wrapping_mul(146097).wrapping_add(doe).wrapping_sub(719468)
+}
+
+// Howard Hinnant: civil (y, m in 1..=12, d in 1..=31) from days since 1970-01-01.
+@no_alloc
+fn civil_from_days(z_in: i64, out_y: *mut i64, out_m: *mut i64, out_d: *mut i64) {
+    z := z_in.wrapping_add(719468)
+    era := floor_div(z, 146097)
+    doe := z.wrapping_sub(era.wrapping_mul(146097))
+    yoe := (doe.wrapping_sub(doe / 1460).wrapping_add(doe / 36524).wrapping_sub(doe / 146096)) / 365
+    mut y := yoe.wrapping_add(era.wrapping_mul(400))
+    doy := doe.wrapping_sub(yoe.wrapping_mul(365).wrapping_add(yoe / 4).wrapping_sub(yoe / 100))
+    mp := (doy.wrapping_mul(5).wrapping_add(2)) / 153
+    d := doy.wrapping_sub((mp.wrapping_mul(153).wrapping_add(2)) / 5).wrapping_add(1)
+    m := if mp < 10 { mp.wrapping_add(3) } else { mp.wrapping_sub(9) }
+    if m <= 2 {
+        y = y.wrapping_add(1)
+    }
+    unsafe {
+        out_y.write(y)
+        out_m.write(m)
+        out_d.write(d)
+    }
+}
+
+@no_alloc
+fn day_of_year(year: i64, month: i64, day: i64) -> i64 {
+    mut cum: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    mut idx := month.wrapping_sub(1)
+    if idx < 0 { idx = 0 }
+    if idx > 11 { idx = 11 }
+    mut yday := cum[i32(idx)].wrapping_add(day.wrapping_sub(1))
+    if month > 2 && is_leap_year(year) {
+        yday = yday.wrapping_add(1)
+    }
+    yday
+}
+
+@no_alloc
+fn days_in_year(year: i64) -> i64 {
+    if is_leap_year(year) { 366 } else { 365 }
+}
+
+// Returns weekday 0=Sunday .. 6=Saturday from days since 1970-01-01 (Thursday=4).
+@no_alloc
+fn weekday_from_days(days: i64) -> i64 {
+    floor_mod(days.wrapping_add(4), 7)
+}
+
+@no_alloc
+fn iso_week_info(year: i64, yday: i64, wday: i64, out_week: *mut i64, out_iso_year: *mut i64) {
+    // ISO weekday: Mon=0 .. Sun=6
+    iw := (wday.wrapping_add(6)) % 7
+    mut iy := year
+    mut w := floor_div(yday.wrapping_sub(iw).wrapping_add(10), 7)
+    if w < 1 {
+        iy = year.wrapping_sub(1)
+        prev_days := days_in_year(iy)
+        prev_wday := floor_mod(wday.wrapping_sub(yday.wrapping_add(1)), 7)
+        prev_iw := (prev_wday.wrapping_add(6)) % 7
+        w = floor_div(prev_days.wrapping_sub(1).wrapping_sub(prev_iw).wrapping_add(10), 7)
+    } else {
+        cur_days := days_in_year(year)
+        if w == 53 {
+            // Check whether Dec 31 has Thursday in the next year (i.e. Jan 1 next year is Mon..Thu).
+            dec31_wday := floor_mod(wday.wrapping_add(cur_days.wrapping_sub(1).wrapping_sub(yday)), 7)
+            dec31_iw := (dec31_wday.wrapping_add(6)) % 7
+            if dec31_iw < 3 {
+                w = 1
+                iy = year.wrapping_add(1)
+            }
+        }
+    }
+    unsafe {
+        out_week.write(w)
+        out_iso_year.write(iy)
+    }
+}
+
+@no_alloc
+fn wday_abbr(wday: i32) -> *const u8 {
+    if wday == 0 { return c"Sun".as_ptr().cast<u8>() }
+    if wday == 1 { return c"Mon".as_ptr().cast<u8>() }
+    if wday == 2 { return c"Tue".as_ptr().cast<u8>() }
+    if wday == 3 { return c"Wed".as_ptr().cast<u8>() }
+    if wday == 4 { return c"Thu".as_ptr().cast<u8>() }
+    if wday == 5 { return c"Fri".as_ptr().cast<u8>() }
+    if wday == 6 { return c"Sat".as_ptr().cast<u8>() }
+    c"???".as_ptr().cast<u8>()
+}
+
+@no_alloc
+fn wday_full(wday: i32) -> *const u8 {
+    if wday == 0 { return c"Sunday".as_ptr().cast<u8>() }
+    if wday == 1 { return c"Monday".as_ptr().cast<u8>() }
+    if wday == 2 { return c"Tuesday".as_ptr().cast<u8>() }
+    if wday == 3 { return c"Wednesday".as_ptr().cast<u8>() }
+    if wday == 4 { return c"Thursday".as_ptr().cast<u8>() }
+    if wday == 5 { return c"Friday".as_ptr().cast<u8>() }
+    if wday == 6 { return c"Saturday".as_ptr().cast<u8>() }
+    c"???".as_ptr().cast<u8>()
+}
+
+@no_alloc
+fn mon_abbr(mon: i32) -> *const u8 {
+    if mon == 0 { return c"Jan".as_ptr().cast<u8>() }
+    if mon == 1 { return c"Feb".as_ptr().cast<u8>() }
+    if mon == 2 { return c"Mar".as_ptr().cast<u8>() }
+    if mon == 3 { return c"Apr".as_ptr().cast<u8>() }
+    if mon == 4 { return c"May".as_ptr().cast<u8>() }
+    if mon == 5 { return c"Jun".as_ptr().cast<u8>() }
+    if mon == 6 { return c"Jul".as_ptr().cast<u8>() }
+    if mon == 7 { return c"Aug".as_ptr().cast<u8>() }
+    if mon == 8 { return c"Sep".as_ptr().cast<u8>() }
+    if mon == 9 { return c"Oct".as_ptr().cast<u8>() }
+    if mon == 10 { return c"Nov".as_ptr().cast<u8>() }
+    if mon == 11 { return c"Dec".as_ptr().cast<u8>() }
+    c"???".as_ptr().cast<u8>()
+}
+
+@no_alloc
+fn mon_full(mon: i32) -> *const u8 {
+    if mon == 0 { return c"January".as_ptr().cast<u8>() }
+    if mon == 1 { return c"February".as_ptr().cast<u8>() }
+    if mon == 2 { return c"March".as_ptr().cast<u8>() }
+    if mon == 3 { return c"April".as_ptr().cast<u8>() }
+    if mon == 4 { return c"May".as_ptr().cast<u8>() }
+    if mon == 5 { return c"June".as_ptr().cast<u8>() }
+    if mon == 6 { return c"July".as_ptr().cast<u8>() }
+    if mon == 7 { return c"August".as_ptr().cast<u8>() }
+    if mon == 8 { return c"September".as_ptr().cast<u8>() }
+    if mon == 9 { return c"October".as_ptr().cast<u8>() }
+    if mon == 10 { return c"November".as_ptr().cast<u8>() }
+    if mon == 11 { return c"December".as_ptr().cast<u8>() }
+    c"???".as_ptr().cast<u8>()
+}
+
+@no_alloc
+unsafe fn put_byte(out: *mut u8, max: usize, pos: *mut usize, b: u8) -> bool {
+    p := pos.read()
+    if p >= max {
+        return false
+    }
+    out.byte_add(p).write(b)
+    pos.write(p.wrapping_add(1))
+    true
+}
+
+@no_alloc
+unsafe fn put_cstr(out: *mut u8, max: usize, pos: *mut usize, s: *const u8) -> bool {
+    if s.is_null() {
+        return true
+    }
+    mut i: usize = 0
+    while true {
+        b := s.byte_add(i).read()
+        if b == 0 {
+            return true
+        }
+        if !put_byte(out, max, pos, b) {
+            return false
+        }
+        i = i.wrapping_add(1)
+    }
+    true
+}
+
+@no_alloc
+unsafe fn put_uint_pad(out: *mut u8, max: usize, pos: *mut usize, val_in: i64, width: i32, pad_ch: u8) -> bool {
+    mut val := val_in
+    mut neg := false
+    if val < 0 {
+        neg = true
+        val = val.wrapping_mul(-1)
+    }
+    mut tmp: [u8; 24] = [0; 24]
+    mut len: i32 = 0
+    if val == 0 {
+        tmp[0] = b'0'
+        len = 1
+    } else {
+        while val > 0 && len < 24 {
+            tmp[len] = u8(b'0').wrapping_add(u8(val % 10))
+            val = val / 10
+            len = len.wrapping_add(1)
+        }
+    }
+    total := if neg { len.wrapping_add(1) } else { len }
+    if neg && pad_ch == b'0' {
+        if !put_byte(out, max, pos, b'-') { return false }
+    }
+    mut p := total
+    while p < width {
+        if !put_byte(out, max, pos, pad_ch) { return false }
+        p = p.wrapping_add(1)
+    }
+    if neg && pad_ch != b'0' {
+        if !put_byte(out, max, pos, b'-') { return false }
+    }
+    mut i := len.wrapping_sub(1)
+    while i >= 0 {
+        if !put_byte(out, max, pos, tmp[i]) { return false }
+        i = i.wrapping_sub(1)
+    }
+    true
+}
+
+@no_alloc
+unsafe fn put_signed_int(out: *mut u8, max: usize, pos: *mut usize, val: i64) -> bool {
+    if val == -9223372036854775807 - 1 {
+        return put_cstr(out, max, pos, c"-9223372036854775808".as_ptr().cast<u8>())
+    }
+    put_uint_pad(out, max, pos, val, 1, b'0')
+}
+
+@no_alloc
+unsafe fn put_tz_offset(out: *mut u8, max: usize, pos: *mut usize, gmtoff: i64) -> bool {
+    mut off := gmtoff
+    sign := if off < 0 { b'-' } else { b'+' }
+    if off < 0 { off = -off }
+    total_min := off / 60
+    hh := total_min / 60
+    mm := total_min % 60
+    if !put_byte(out, max, pos, sign) { return false }
+    if !put_uint_pad(out, max, pos, hh, 2, b'0') { return false }
+    put_uint_pad(out, max, pos, mm, 2, b'0')
+}
+
+pub unsafe fn dlibc_clock_gettime(clk_id: i32, tp: *mut ty.Timespec) -> i32 {
+    os.os_clock_gettime(clk_id, tp)
+}
+
+pub unsafe fn dlibc_clock_getres(clk_id: i32, res: *mut ty.Timespec) -> i32 {
+    os.os_clock_getres(clk_id, res)
+}
+
+pub unsafe fn dlibc_nanosleep(req: *const ty.Timespec, rem: *mut ty.Timespec) -> i32 {
+    os.os_nanosleep(req, rem)
+}
+
+pub unsafe fn dlibc_gettimeofday(tv: *mut ty.Timeval, tz: *mut u8) -> i32 {
+    os.os_gettimeofday(tv, tz)
+}
+
+pub unsafe fn dlibc_time(tloc: *mut i64) -> i64 {
+    mut ts := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+    if os.os_clock_gettime(ty.CLOCK_REALTIME, addr_of(&mut ts)) != 0 {
+        return -1
+    }
+    if !tloc.is_null() {
+        tloc.write(ts.tv_sec)
+    }
+    ts.tv_sec
+}
+
+pub unsafe fn dlibc_clock() -> i64 {
+    mut ts := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+    if os.os_clock_gettime(ty.CLOCK_MONOTONIC, addr_of(&mut ts)) != 0 {
+        return -1
+    }
+    ts.tv_sec.wrapping_mul(CLOCKS_PER_SEC).wrapping_add(ts.tv_nsec / 1000)
+}
+
+@no_alloc
+pub fn dlibc_difftime(time1: i64, time0: i64) -> f64 {
+    f64(time1.wrapping_sub(time0))
+}
+
+pub unsafe fn dlibc_timespec_get(ts: *mut ty.Timespec, base: i32) -> i32 {
+    if base != TIME_UTC || ts.is_null() {
+        return 0
+    }
+    if os.os_clock_gettime(ty.CLOCK_REALTIME, ts) != 0 {
+        return 0
+    }
+    base
+}
+
+@no_alloc
+pub unsafe fn dlibc_gmtime_r(timep: *const i64, result: *mut ty.Tm) -> *mut ty.Tm {
+    if timep.is_null() || result.is_null() {
+        return ffi.null_mut<ty.Tm>()
+    }
+    t := timep.read()
+    days := floor_div(t, 86400)
+    secs_of_day := floor_mod(t, 86400)
+    mut y: i64 = 0
+    mut m: i64 = 0
+    mut d: i64 = 0
+    civil_from_days(days, addr_of(&mut y), addr_of(&mut m), addr_of(&mut d))
+    result.tm_sec = i32(secs_of_day % 60)
+    result.tm_min = i32((secs_of_day / 60) % 60)
+    result.tm_hour = i32(secs_of_day / 3600)
+    result.tm_mday = i32(d)
+    result.tm_mon = i32(m.wrapping_sub(1))
+    result.tm_year = i32(y.wrapping_sub(1900))
+    result.tm_wday = i32(weekday_from_days(days))
+    result.tm_yday = i32(day_of_year(y, m, d))
+    result.tm_isdst = 0
+    result.tm_gmtoff = 0
+    result.tm_zone = c"UTC".as_ptr().cast<u8>()
+    result
+}
+
+@no_alloc
+pub unsafe fn dlibc_gmtime(timep: *const i64) -> *mut ty.Tm {
+    dlibc_gmtime_r(timep, addr_of_mut(GMTIME_BUF))
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_localtime_r(timep: *const i64, result: *mut ty.Tm) -> *mut ty.Tm {
+    c_localtime_r(timep, result)
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_localtime_r(timep: *const i64, result: *mut ty.Tm) -> *mut ty.Tm {
+    dlibc_gmtime_r(timep, result)
+}
+
+pub unsafe fn dlibc_localtime(timep: *const i64) -> *mut ty.Tm {
+    dlibc_localtime_r(timep, addr_of_mut(LOCALTIME_BUF))
+}
+
+@no_alloc
+pub unsafe fn dlibc_timegm(tm: *mut ty.Tm) -> i64 {
+    if tm.is_null() {
+        return -1
+    }
+    mut y := i64(tm.tm_year).wrapping_add(1900)
+    mut mon := i64(tm.tm_mon)
+    // Normalize month into 0..11
+    y = y.wrapping_add(floor_div(mon, 12))
+    mon = floor_mod(mon, 12)
+    // Compute exact timestamp including out-of-range sec/min/hour/mday
+    days0 := days_from_civil(y, mon.wrapping_add(1), i64(tm.tm_mday))
+    total := days0
+        .wrapping_mul(86400)
+        .wrapping_add(i64(tm.tm_hour).wrapping_mul(3600))
+        .wrapping_add(i64(tm.tm_min).wrapping_mul(60))
+        .wrapping_add(i64(tm.tm_sec))
+    _ := dlibc_gmtime_r(addr_of(&total), tm)
+    total
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_mktime(tm: *mut ty.Tm) -> i64 {
+    c_mktime(tm)
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_mktime(tm: *mut ty.Tm) -> i64 {
+    dlibc_timegm(tm)
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_tzset() {
+    c_tzset()
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_tzset() {
+}
+
+@no_alloc
+pub unsafe fn dlibc_asctime_r(tm: *const ty.Tm, buf: *mut u8) -> *mut u8 {
+    if tm.is_null() || buf.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    mut pos: usize = 0
+    _ := put_cstr(buf, usize(25), addr_of(&mut pos), wday_abbr(tm.tm_wday))
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b' ')
+    _ := put_cstr(buf, usize(25), addr_of(&mut pos), mon_abbr(tm.tm_mon))
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b' ')
+    _ := put_uint_pad(buf, usize(25), addr_of(&mut pos), i64(tm.tm_mday), 2, b' ')
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b' ')
+    _ := put_uint_pad(buf, usize(25), addr_of(&mut pos), i64(tm.tm_hour), 2, b'0')
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b':')
+    _ := put_uint_pad(buf, usize(25), addr_of(&mut pos), i64(tm.tm_min), 2, b'0')
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b':')
+    _ := put_uint_pad(buf, usize(25), addr_of(&mut pos), i64(tm.tm_sec), 2, b'0')
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b' ')
+    _ := put_uint_pad(buf, usize(25), addr_of(&mut pos), i64(tm.tm_year).wrapping_add(1900), 4, b'0')
+    _ := put_byte(buf, usize(25), addr_of(&mut pos), b'\n')
+    buf.byte_add(pos).write(0)
+    buf
+}
+
+@no_alloc
+pub unsafe fn dlibc_asctime(tm: *const ty.Tm) -> *mut u8 {
+    dlibc_asctime_r(tm, addr_of_mut(ASCTIME_BUF[0]))
+}
+
+pub unsafe fn dlibc_ctime_r(timep: *const i64, buf: *mut u8) -> *mut u8 {
+    mut tm := ffi.zeroed<ty.Tm>()
+    if dlibc_localtime_r(timep, addr_of(&mut tm)).is_null() {
+        return ffi.null_mut<u8>()
+    }
+    dlibc_asctime_r(addr_of(&tm), buf)
+}
+
+pub unsafe fn dlibc_ctime(timep: *const i64) -> *mut u8 {
+    dlibc_ctime_r(timep, addr_of_mut(ASCTIME_BUF[0]))
+}
+
+@no_alloc
+unsafe fn strftime_inner(out: *mut u8, cap: usize, pos: *mut usize, fmt: *const u8, tm: *const ty.Tm) -> bool {
+    mut fi: usize = 0
+    while true {
+        ch := fmt.byte_add(fi).read()
+        if ch == 0 {
+            return true
+        }
+        if ch != b'%' {
+            if !put_byte(out, cap, pos, ch) { return false }
+            fi = fi.wrapping_add(1)
+            continue
+        }
+        fi = fi.wrapping_add(1)
+        mut spec := fmt.byte_add(fi).read()
+        if spec == b'E' || spec == b'O' {
+            fi = fi.wrapping_add(1)
+            spec = fmt.byte_add(fi).read()
+        }
+        if spec == 0 {
+            return true
+        }
+        fi = fi.wrapping_add(1)
+        year := i64(tm.tm_year).wrapping_add(1900)
+        if spec == b'%' {
+            if !put_byte(out, cap, pos, b'%') { return false }
+        } else if spec == b'n' {
+            if !put_byte(out, cap, pos, b'\n') { return false }
+        } else if spec == b't' {
+            if !put_byte(out, cap, pos, b'\t') { return false }
+        } else if spec == b'Y' {
+            if !put_uint_pad(out, cap, pos, year, 4, b'0') { return false }
+        } else if spec == b'y' {
+            if !put_uint_pad(out, cap, pos, floor_mod(year, 100), 2, b'0') { return false }
+        } else if spec == b'C' {
+            if !put_uint_pad(out, cap, pos, floor_div(year, 100), 2, b'0') { return false }
+        } else if spec == b'm' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_mon).wrapping_add(1), 2, b'0') { return false }
+        } else if spec == b'd' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_mday), 2, b'0') { return false }
+        } else if spec == b'e' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_mday), 2, b' ') { return false }
+        } else if spec == b'H' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_hour), 2, b'0') { return false }
+        } else if spec == b'k' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_hour), 2, b' ') { return false }
+        } else if spec == b'I' {
+            mut h12 := tm.tm_hour % 12
+            if h12 == 0 { h12 = 12 }
+            if !put_uint_pad(out, cap, pos, i64(h12), 2, b'0') { return false }
+        } else if spec == b'l' {
+            mut h12 := tm.tm_hour % 12
+            if h12 == 0 { h12 = 12 }
+            if !put_uint_pad(out, cap, pos, i64(h12), 2, b' ') { return false }
+        } else if spec == b'M' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_min), 2, b'0') { return false }
+        } else if spec == b'S' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_sec), 2, b'0') { return false }
+        } else if spec == b'p' {
+            ap := if tm.tm_hour < 12 { c"AM".as_ptr().cast<u8>() } else { c"PM".as_ptr().cast<u8>() }
+            if !put_cstr(out, cap, pos, ap) { return false }
+        } else if spec == b'P' {
+            ap := if tm.tm_hour < 12 { c"am".as_ptr().cast<u8>() } else { c"pm".as_ptr().cast<u8>() }
+            if !put_cstr(out, cap, pos, ap) { return false }
+        } else if spec == b'a' {
+            if !put_cstr(out, cap, pos, wday_abbr(tm.tm_wday)) { return false }
+        } else if spec == b'A' {
+            if !put_cstr(out, cap, pos, wday_full(tm.tm_wday)) { return false }
+        } else if spec == b'b' || spec == b'h' {
+            if !put_cstr(out, cap, pos, mon_abbr(tm.tm_mon)) { return false }
+        } else if spec == b'B' {
+            if !put_cstr(out, cap, pos, mon_full(tm.tm_mon)) { return false }
+        } else if spec == b'c' {
+            if !strftime_inner(out, cap, pos, c"%a %b %e %H:%M:%S %Y".as_ptr().cast<u8>(), tm) { return false }
+        } else if spec == b'x' || spec == b'D' {
+            if !strftime_inner(out, cap, pos, c"%m/%d/%y".as_ptr().cast<u8>(), tm) { return false }
+        } else if spec == b'X' || spec == b'T' {
+            if !strftime_inner(out, cap, pos, c"%H:%M:%S".as_ptr().cast<u8>(), tm) { return false }
+        } else if spec == b'F' {
+            if !strftime_inner(out, cap, pos, c"%Y-%m-%d".as_ptr().cast<u8>(), tm) { return false }
+        } else if spec == b'R' {
+            if !strftime_inner(out, cap, pos, c"%H:%M".as_ptr().cast<u8>(), tm) { return false }
+        } else if spec == b'r' {
+            if !strftime_inner(out, cap, pos, c"%I:%M:%S %p".as_ptr().cast<u8>(), tm) { return false }
+        } else if spec == b'j' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_yday).wrapping_add(1), 3, b'0') { return false }
+        } else if spec == b'w' {
+            if !put_uint_pad(out, cap, pos, i64(tm.tm_wday), 1, b'0') { return false }
+        } else if spec == b'u' {
+            u := if tm.tm_wday == 0 { 7 } else { i64(tm.tm_wday) }
+            if !put_uint_pad(out, cap, pos, u, 1, b'0') { return false }
+        } else if spec == b'U' {
+            u_wk := floor_div(i64(tm.tm_yday).wrapping_add(7).wrapping_sub(i64(tm.tm_wday)), 7)
+            if !put_uint_pad(out, cap, pos, u_wk, 2, b'0') { return false }
+        } else if spec == b'W' {
+            mw := (i64(tm.tm_wday).wrapping_add(6)) % 7
+            w_wk := floor_div(i64(tm.tm_yday).wrapping_add(7).wrapping_sub(mw), 7)
+            if !put_uint_pad(out, cap, pos, w_wk, 2, b'0') { return false }
+        } else if spec == b'V' || spec == b'G' || spec == b'g' {
+            mut iso_w: i64 = 0
+            mut iso_y: i64 = 0
+            iso_week_info(year, i64(tm.tm_yday), i64(tm.tm_wday), addr_of(&mut iso_w), addr_of(&mut iso_y))
+            if spec == b'V' {
+                if !put_uint_pad(out, cap, pos, iso_w, 2, b'0') { return false }
+            } else if spec == b'G' {
+                if !put_uint_pad(out, cap, pos, iso_y, 4, b'0') { return false }
+            } else {
+                if !put_uint_pad(out, cap, pos, floor_mod(iso_y, 100), 2, b'0') { return false }
+            }
+        } else if spec == b'z' {
+            if !put_tz_offset(out, cap, pos, tm.tm_gmtoff) { return false }
+        } else if spec == b'Z' {
+            z := if !tm.tm_zone.is_null() { tm.tm_zone } else { c"UTC".as_ptr().cast<u8>() }
+            if !put_cstr(out, cap, pos, z) { return false }
+        } else if spec == b's' {
+            days := days_from_civil(year, i64(tm.tm_mon).wrapping_add(1), i64(tm.tm_mday))
+            epoch := days
+                .wrapping_mul(86400)
+                .wrapping_add(i64(tm.tm_hour).wrapping_mul(3600))
+                .wrapping_add(i64(tm.tm_min).wrapping_mul(60))
+                .wrapping_add(i64(tm.tm_sec))
+                .wrapping_sub(tm.tm_gmtoff)
+            if !put_signed_int(out, cap, pos, epoch) { return false }
+        } else {
+            if !put_byte(out, cap, pos, b'%') { return false }
+            if !put_byte(out, cap, pos, spec) { return false }
+        }
+    }
+    true
+}
+
+@no_alloc
+pub unsafe fn dlibc_strftime(s: *mut u8, max: usize, format: *const u8, tm: *const ty.Tm) -> usize {
+    if s.is_null() || max == usize(0) || format.is_null() || tm.is_null() {
+        return usize(0)
+    }
+    mut pos: usize = 0
+    if !strftime_inner(s, max.wrapping_sub(usize(1)), addr_of(&mut pos), format, tm) {
+        return usize(0)
+    }
+    s.byte_add(pos).write(0)
+    pos
+}
+
+@no_alloc
+fn is_ascii_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 11 || b == 12
+}
+
+@no_alloc
+fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b.wrapping_add(32) } else { b }
+}
+
+@no_alloc
+unsafe fn match_ci_prefix(s: *const u8, si: *mut usize, word: *const u8) -> bool {
+    mut i: usize = 0
+    base := si.read()
+    while true {
+        wb := word.byte_add(i).read()
+        if wb == 0 {
+            si.write(base.wrapping_add(i))
+            return true
+        }
+        sb := s.byte_add(base.wrapping_add(i)).read()
+        if ascii_lower(sb) != ascii_lower(wb) {
+            return false
+        }
+        i = i.wrapping_add(1)
+    }
+    false
+}
+
+@no_alloc
+unsafe fn parse_digits(s: *const u8, si: *mut usize, max_digits: i32, out: *mut i64) -> bool {
+    mut i: i32 = 0
+    mut v: i64 = 0
+    mut base := si.read()
+    while i < max_digits {
+        b := s.byte_add(base).read()
+        if b < b'0' || b > b'9' {
+            break
+        }
+        v = v.wrapping_mul(10).wrapping_add(i64(b.wrapping_sub(b'0')))
+        base = base.wrapping_add(1)
+        i = i.wrapping_add(1)
+    }
+    if i == 0 {
+        return false
+    }
+    si.write(base)
+    out.write(v)
+    true
+}
+
+@no_alloc
+unsafe fn strptime_inner(s: *const u8, si: *mut usize, fmt: *const u8, tm: *mut ty.Tm, h12_flag: *mut i32, pm_flag: *mut i32) -> bool {
+    mut fi: usize = 0
+    while true {
+        fc := fmt.byte_add(fi).read()
+        if fc == 0 {
+            return true
+        }
+        if is_ascii_space(fc) {
+            while is_ascii_space(s.byte_add(si.read()).read()) {
+                si.write(si.read().wrapping_add(1))
+            }
+            while is_ascii_space(fmt.byte_add(fi).read()) {
+                fi = fi.wrapping_add(1)
+            }
+            continue
+        }
+        if fc != b'%' {
+            if s.byte_add(si.read()).read() != fc {
+                return false
+            }
+            si.write(si.read().wrapping_add(1))
+            fi = fi.wrapping_add(1)
+            continue
+        }
+        fi = fi.wrapping_add(1)
+        mut spec := fmt.byte_add(fi).read()
+        if spec == b'E' || spec == b'O' {
+            fi = fi.wrapping_add(1)
+            spec = fmt.byte_add(fi).read()
+        }
+        if spec == 0 { return false }
+        fi = fi.wrapping_add(1)
+        mut v: i64 = 0
+        if spec == b'%' {
+            if s.byte_add(si.read()).read() != b'%' { return false }
+            si.write(si.read().wrapping_add(1))
+        } else if spec == b'n' || spec == b't' {
+            while is_ascii_space(s.byte_add(si.read()).read()) {
+                si.write(si.read().wrapping_add(1))
+            }
+        } else if spec == b'Y' {
+            if !parse_digits(s, si, 4, addr_of(&mut v)) { return false }
+            tm.tm_year = i32(v.wrapping_sub(1900))
+        } else if spec == b'y' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            tm.tm_year = if v >= 69 { i32(v) } else { i32(v.wrapping_add(100)) }
+        } else if spec == b'C' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            rem := i64(tm.tm_year).wrapping_add(1900) % 100
+            tm.tm_year = i32(v.wrapping_mul(100).wrapping_add(rem).wrapping_sub(1900))
+        } else if spec == b'm' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            if v < 1 || v > 12 { return false }
+            tm.tm_mon = i32(v.wrapping_sub(1))
+        } else if spec == b'd' || spec == b'e' {
+            while s.byte_add(si.read()).read() == b' ' {
+                si.write(si.read().wrapping_add(1))
+            }
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            if v < 1 || v > 31 { return false }
+            tm.tm_mday = i32(v)
+        } else if spec == b'H' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            if v < 0 || v > 23 { return false }
+            tm.tm_hour = i32(v)
+        } else if spec == b'I' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            if v < 1 || v > 12 { return false }
+            tm.tm_hour = i32(v % 12)
+            h12_flag.write(1)
+        } else if spec == b'M' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            if v < 0 || v > 59 { return false }
+            tm.tm_min = i32(v)
+        } else if spec == b'S' {
+            if !parse_digits(s, si, 2, addr_of(&mut v)) { return false }
+            if v < 0 || v > 60 { return false }
+            tm.tm_sec = i32(v)
+        } else if spec == b'j' {
+            if !parse_digits(s, si, 3, addr_of(&mut v)) { return false }
+            if v < 1 || v > 366 { return false }
+            tm.tm_yday = i32(v.wrapping_sub(1))
+        } else if spec == b'w' {
+            if !parse_digits(s, si, 1, addr_of(&mut v)) { return false }
+            if v < 0 || v > 6 { return false }
+            tm.tm_wday = i32(v)
+        } else if spec == b'p' {
+            if match_ci_prefix(s, si, c"am".as_ptr().cast<u8>()) {
+                pm_flag.write(0)
+            } else if match_ci_prefix(s, si, c"pm".as_ptr().cast<u8>()) {
+                pm_flag.write(1)
+            } else {
+                return false
+            }
+        } else if spec == b'a' || spec == b'A' {
+            mut matched := false
+            mut wd: i32 = 0
+            while wd < 7 {
+                if match_ci_prefix(s, si, wday_full(wd)) || match_ci_prefix(s, si, wday_abbr(wd)) {
+                    tm.tm_wday = wd
+                    matched = true
+                    break
+                }
+                wd = wd.wrapping_add(1)
+            }
+            if !matched { return false }
+        } else if spec == b'b' || spec == b'B' || spec == b'h' {
+            mut matched := false
+            mut mo: i32 = 0
+            while mo < 12 {
+                if match_ci_prefix(s, si, mon_full(mo)) || match_ci_prefix(s, si, mon_abbr(mo)) {
+                    tm.tm_mon = mo
+                    matched = true
+                    break
+                }
+                mo = mo.wrapping_add(1)
+            }
+            if !matched { return false }
+        } else if spec == b'F' {
+            if !strptime_inner(s, si, c"%Y-%m-%d".as_ptr().cast<u8>(), tm, h12_flag, pm_flag) { return false }
+        } else if spec == b'T' {
+            if !strptime_inner(s, si, c"%H:%M:%S".as_ptr().cast<u8>(), tm, h12_flag, pm_flag) { return false }
+        } else if spec == b'R' {
+            if !strptime_inner(s, si, c"%H:%M".as_ptr().cast<u8>(), tm, h12_flag, pm_flag) { return false }
+        } else if spec == b'D' {
+            if !strptime_inner(s, si, c"%m/%d/%y".as_ptr().cast<u8>(), tm, h12_flag, pm_flag) { return false }
+        } else if spec == b's' {
+            mut neg := false
+            if s.byte_add(si.read()).read() == b'-' {
+                neg = true
+                si.write(si.read().wrapping_add(1))
+            }
+            if !parse_digits(s, si, 19, addr_of(&mut v)) { return false }
+            if neg { v = -v }
+            _ := dlibc_gmtime_r(addr_of(&v), tm)
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+@no_alloc
+pub unsafe fn dlibc_strptime(s: *const u8, format: *const u8, tm: *mut ty.Tm) -> *mut u8 {
+    if s.is_null() || format.is_null() || tm.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    mut si: usize = 0
+    mut h12_flag: i32 = 0
+    mut pm_flag: i32 = -1
+    if !strptime_inner(s, addr_of(&mut si), format, tm, addr_of(&mut h12_flag), addr_of(&mut pm_flag)) {
+        return ffi.null_mut<u8>()
+    }
+    if h12_flag != 0 && pm_flag == 1 {
+        tm.tm_hour = tm.tm_hour.wrapping_add(12)
+    }
+    s.byte_add(si).cast_mut()
+}

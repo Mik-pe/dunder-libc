@@ -1,0 +1,148 @@
+// Pure @no_alloc ASCII character classification and case conversion (<ctype.h>).
+// All functions handle EOF (-1) and unsigned-char range 0..=255 safely.
+
+const CT_UPPER: u16 = 1
+const CT_LOWER: u16 = 2
+const CT_DIGIT: u16 = 4
+const CT_XDIGIT: u16 = 8
+const CT_SPACE: u16 = 16
+const CT_BLANK: u16 = 32
+const CT_CNTRL: u16 = 64
+const CT_PUNCT: u16 = 128
+const CT_PRINT: u16 = 256
+const CT_GRAPH: u16 = 512
+
+const CT_ALPHA: u16 = 3 // CT_UPPER | CT_LOWER
+const CT_ALNUM: u16 = 7 // CT_UPPER | CT_LOWER | CT_DIGIT
+
+// POSIX C-locale classification flags for bytes 0..=255 (128..=255 are 0).
+const CTYPE_TABLE: [u16; 256] = [
+    // 0x00..=0x07
+    64, 64, 64, 64, 64, 64, 64, 64,
+    // 0x08..=0x0F (\t=0x09, \n=0x0A, \v=0x0B, \f=0x0C, \r=0x0D)
+    64, 112, 80, 80, 80, 80, 64, 64,
+    // 0x10..=0x17
+    64, 64, 64, 64, 64, 64, 64, 64,
+    // 0x18..=0x1F
+    64, 64, 64, 64, 64, 64, 64, 64,
+    // 0x20..=0x27 (' ' = 0x20, '!'..='\'' = punct+graph+print)
+    304, 896, 896, 896, 896, 896, 896, 896,
+    // 0x28..=0x2F
+    896, 896, 896, 896, 896, 896, 896, 896,
+    // 0x30..=0x37 ('0'..='7' = digit+xdigit+graph+print)
+    780, 780, 780, 780, 780, 780, 780, 780,
+    // 0x38..=0x3F ('8'..'9', ':'..='?')
+    780, 780, 896, 896, 896, 896, 896, 896,
+    // 0x40..=0x47 ('@', 'A'..='F', 'G')
+    896, 777, 777, 777, 777, 777, 777, 769,
+    // 0x48..=0x4F ('H'..='O')
+    769, 769, 769, 769, 769, 769, 769, 769,
+    // 0x50..=0x57 ('P'..='W')
+    769, 769, 769, 769, 769, 769, 769, 769,
+    // 0x58..=0x5F ('X'..='Z', '['..='_')
+    769, 769, 769, 896, 896, 896, 896, 896,
+    // 0x60..=0x67 ('`', 'a'..='f', 'g')
+    896, 778, 778, 778, 778, 778, 778, 770,
+    // 0x68..=0x6F ('h'..='o')
+    770, 770, 770, 770, 770, 770, 770, 770,
+    // 0x70..=0x77 ('p'..='w')
+    770, 770, 770, 770, 770, 770, 770, 770,
+    // 0x78..=0x7F ('x'..='z', '{'..='~', DEL=0x7F)
+    770, 770, 770, 896, 896, 896, 896, 64,
+    // 0x80..=0xFF (non-ASCII bytes have no flags in the C locale)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@no_alloc
+@inline(always)
+fn ct_test(c: i32, mask: u16) -> i32 {
+    if c < 0 || c > 255 { return 0 }
+    if CTYPE_TABLE[c].bit_and(mask) != 0 { 1 } else { 0 }
+}
+
+@no_alloc
+pub fn dlibc_isalnum(c: i32) -> i32 {
+    ct_test(c, CT_ALNUM)
+}
+
+@no_alloc
+pub fn dlibc_isalpha(c: i32) -> i32 {
+    ct_test(c, CT_ALPHA)
+}
+
+@no_alloc
+pub fn dlibc_isblank(c: i32) -> i32 {
+    ct_test(c, CT_BLANK)
+}
+
+@no_alloc
+pub fn dlibc_iscntrl(c: i32) -> i32 {
+    ct_test(c, CT_CNTRL)
+}
+
+@no_alloc
+pub fn dlibc_isdigit(c: i32) -> i32 {
+    ct_test(c, CT_DIGIT)
+}
+
+@no_alloc
+pub fn dlibc_isgraph(c: i32) -> i32 {
+    ct_test(c, CT_GRAPH)
+}
+
+@no_alloc
+pub fn dlibc_islower(c: i32) -> i32 {
+    ct_test(c, CT_LOWER)
+}
+
+@no_alloc
+pub fn dlibc_isprint(c: i32) -> i32 {
+    ct_test(c, CT_PRINT)
+}
+
+@no_alloc
+pub fn dlibc_ispunct(c: i32) -> i32 {
+    ct_test(c, CT_PUNCT)
+}
+
+@no_alloc
+pub fn dlibc_isspace(c: i32) -> i32 {
+    ct_test(c, CT_SPACE)
+}
+
+@no_alloc
+pub fn dlibc_isupper(c: i32) -> i32 {
+    ct_test(c, CT_UPPER)
+}
+
+@no_alloc
+pub fn dlibc_isxdigit(c: i32) -> i32 {
+    ct_test(c, CT_XDIGIT)
+}
+
+@no_alloc
+pub fn dlibc_isascii(c: i32) -> i32 {
+    if c >= 0 && c <= 127 { 1 } else { 0 }
+}
+
+@no_alloc
+pub fn dlibc_tolower(c: i32) -> i32 {
+    if c >= 65 && c <= 90 { c.wrapping_add(32) } else { c }
+}
+
+@no_alloc
+pub fn dlibc_toupper(c: i32) -> i32 {
+    if c >= 97 && c <= 122 { c.wrapping_sub(32) } else { c }
+}
+
+@no_alloc
+pub fn dlibc_toascii(c: i32) -> i32 {
+    c.bit_and(0x7f)
+}

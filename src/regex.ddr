@@ -1,0 +1,1460 @@
+capability unsafe
+
+import std.ffi as ffi
+import .types as ty
+import .os.mod as os
+
+// POSIX <fnmatch.h>, <regex.h> (Pike/Thompson NFA VM — linear-time O(n*m), zero ReDoS),
+// and <glob.h>. Zero Dunder heap allocations (regex bytecode & glob buffers use os_mmap).
+
+// ============================================================================
+// Constants (matching include/fnmatch.h, include/regex.h, include/glob.h)
+// ============================================================================
+
+pub const FNM_NOMATCH: i32 = 1
+pub const FNM_PATHNAME: i32 = 1
+pub const FNM_NOESCAPE: i32 = 2
+pub const FNM_PERIOD: i32 = 4
+pub const FNM_LEADING_DIR: i32 = 8
+pub const FNM_CASEFOLD: i32 = 16
+
+pub const REG_EXTENDED: i32 = 1
+pub const REG_ICASE: i32 = 2
+pub const REG_NOSUB: i32 = 4
+pub const REG_NEWLINE: i32 = 8
+
+pub const REG_NOTBOL: i32 = 1
+pub const REG_NOTEOL: i32 = 2
+
+pub const REG_NOMATCH: i32 = 1
+pub const REG_BADPAT: i32 = 2
+pub const REG_ECOLLATE: i32 = 3
+pub const REG_ECTYPE: i32 = 4
+pub const REG_EESCAPE: i32 = 5
+pub const REG_ESUBREG: i32 = 6
+pub const REG_EBRACK: i32 = 7
+pub const REG_EPAREN: i32 = 8
+pub const REG_EBRACE: i32 = 9
+pub const REG_BADBR: i32 = 10
+pub const REG_ERANGE: i32 = 11
+pub const REG_ESPACE: i32 = 12
+pub const REG_BADRPT: i32 = 13
+
+pub const GLOB_ERR: i32 = 1
+pub const GLOB_MARK: i32 = 2
+pub const GLOB_NOSORT: i32 = 4
+pub const GLOB_DOOFFS: i32 = 8
+pub const GLOB_NOCHECK: i32 = 16
+pub const GLOB_APPEND: i32 = 32
+pub const GLOB_NOESCAPE: i32 = 64
+pub const GLOB_PERIOD: i32 = 128
+
+pub const GLOB_NOSPACE: i32 = 1
+pub const GLOB_ABORTED: i32 = 2
+pub const GLOB_NOMATCH: i32 = 3
+
+const GLOB_MAGIC: u64 = 0x474c4f424d4d4150
+
+@repr(C)
+pub struct DlibcRegexT {
+    re_nsub: usize,
+    internal: *mut u8,
+}
+
+@repr(C)
+pub struct DlibcRegmatchT {
+    rm_so: isize,
+    rm_eo: isize,
+}
+
+@repr(C)
+pub struct DlibcGlobT {
+    gl_pathc: usize,
+    gl_pathv: *mut *mut u8,
+    gl_offs: usize,
+}
+
+// ============================================================================
+// Small pure character helpers
+// ============================================================================
+
+@no_alloc
+fn re_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b.wrapping_add(32) } else { b }
+}
+
+@no_alloc
+fn re_is_alpha(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+}
+
+@no_alloc
+fn re_is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+@no_alloc
+fn re_is_alnum(b: u8) -> bool {
+    re_is_alpha(b) || re_is_digit(b)
+}
+
+@no_alloc
+fn re_is_word(b: u8) -> bool {
+    re_is_alnum(b) || b == b'_'
+}
+
+@no_alloc
+fn re_is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 11 || b == 12
+}
+
+@no_alloc
+fn re_is_blank(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+@no_alloc
+fn re_is_xdigit(b: u8) -> bool {
+    re_is_digit(b) || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+@no_alloc
+fn re_is_upper(b: u8) -> bool {
+    b >= b'A' && b <= b'Z'
+}
+
+@no_alloc
+fn re_is_lower(b: u8) -> bool {
+    b >= b'a' && b <= b'z'
+}
+
+@no_alloc
+fn re_is_cntrl(b: u8) -> bool {
+    b < 32 || b == 127
+}
+
+@no_alloc
+fn re_is_print(b: u8) -> bool {
+    b >= 32 && b <= 126
+}
+
+@no_alloc
+fn re_is_graph(b: u8) -> bool {
+    b > 32 && b <= 126
+}
+
+@no_alloc
+fn re_is_punct(b: u8) -> bool {
+    re_is_graph(b) && !re_is_alnum(b)
+}
+
+@no_alloc
+unsafe fn byte_eq(a: u8, b: u8, icase: bool) -> bool {
+    if icase { re_lower(a) == re_lower(b) } else { a == b }
+}
+
+@no_alloc
+unsafe fn local_strlen(s: *const u8) -> usize {
+    mut n: usize = 0
+    while s.byte_add(n).read() != 0 {
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+@no_alloc
+unsafe fn local_memcpy(dst: *mut u8, src: *const u8, n: usize) {
+    mut i: usize = 0
+    while i < n {
+        dst.byte_add(i).write(src.byte_add(i).read())
+        i = i.wrapping_add(1)
+    }
+}
+
+@no_alloc
+unsafe fn local_strcmp(a: *const u8, b: *const u8) -> i32 {
+    mut i: usize = 0
+    while true {
+        ca := a.byte_add(i).read()
+        cb := b.byte_add(i).read()
+        if ca != cb {
+            return i32(ca).wrapping_sub(i32(cb))
+        }
+        if ca == 0 {
+            return 0
+        }
+        i = i.wrapping_add(1)
+    }
+    0
+}
+
+@no_alloc
+unsafe fn set_bitmap_bit(bits: *mut u8, ch: u8) {
+    idx := usize(ch.shr(3))
+    mask := u8(1).shl(i32(ch.bit_and(7)))
+    bits.byte_add(idx).write(bits.byte_add(idx).read().bit_or(mask))
+}
+
+@no_alloc
+unsafe fn get_bitmap_bit(bits: *const u8, ch: u8) -> bool {
+    idx := usize(ch.shr(3))
+    mask := u8(1).shl(i32(ch.bit_and(7)))
+    bits.byte_add(idx).read().bit_and(mask) != 0
+}
+
+@no_alloc
+unsafe fn match_posix_class_name(p: *const u8, pi: *mut usize, out_bits: *mut u8) -> i32 {
+    // Expects p[*pi..] to start after "[:". Returns 0 on success, 1 if not a class, -1 on error.
+    start := pi.read()
+    mut end := start
+    while true {
+        b := p.byte_add(end).read()
+        if b == 0 {
+            return -1
+        }
+        if b == b':' && p.byte_add(end.wrapping_add(usize(1))).read() == b']' {
+            break
+        }
+        end = end.wrapping_add(usize(1))
+    }
+    len := end.wrapping_sub(start)
+    name := p.byte_add(start)
+    mut cls_id: i32 = 0
+    if len == usize(5) && name.read() == b'a' && name.byte_add(usize(1)).read() == b'l' && name.byte_add(usize(2)).read() == b'n' && name.byte_add(usize(3)).read() == b'u' && name.byte_add(usize(4)).read() == b'm' {
+        cls_id = 1
+    } else if len == usize(5) && name.read() == b'a' && name.byte_add(usize(1)).read() == b'l' && name.byte_add(usize(2)).read() == b'p' && name.byte_add(usize(3)).read() == b'h' && name.byte_add(usize(4)).read() == b'a' {
+        cls_id = 2
+    } else if len == usize(5) && name.read() == b'b' && name.byte_add(usize(1)).read() == b'l' && name.byte_add(usize(2)).read() == b'a' && name.byte_add(usize(3)).read() == b'n' && name.byte_add(usize(4)).read() == b'k' {
+        cls_id = 3
+    } else if len == usize(5) && name.read() == b'c' && name.byte_add(usize(1)).read() == b'n' && name.byte_add(usize(2)).read() == b't' && name.byte_add(usize(3)).read() == b'r' && name.byte_add(usize(4)).read() == b'l' {
+        cls_id = 4
+    } else if len == usize(5) && name.read() == b'd' && name.byte_add(usize(1)).read() == b'i' && name.byte_add(usize(2)).read() == b'g' && name.byte_add(usize(3)).read() == b'i' && name.byte_add(usize(4)).read() == b't' {
+        cls_id = 5
+    } else if len == usize(5) && name.read() == b'g' && name.byte_add(usize(1)).read() == b'r' && name.byte_add(usize(2)).read() == b'a' && name.byte_add(usize(3)).read() == b'p' && name.byte_add(usize(4)).read() == b'h' {
+        cls_id = 6
+    } else if len == usize(5) && name.read() == b'l' && name.byte_add(usize(1)).read() == b'o' && name.byte_add(usize(2)).read() == b'w' && name.byte_add(usize(3)).read() == b'e' && name.byte_add(usize(4)).read() == b'r' {
+        cls_id = 7
+    } else if len == usize(5) && name.read() == b'p' && name.byte_add(usize(1)).read() == b'r' && name.byte_add(usize(2)).read() == b'i' && name.byte_add(usize(3)).read() == b'n' && name.byte_add(usize(4)).read() == b't' {
+        cls_id = 8
+    } else if len == usize(5) && name.read() == b'p' && name.byte_add(usize(1)).read() == b'u' && name.byte_add(usize(2)).read() == b'n' && name.byte_add(usize(3)).read() == b'c' && name.byte_add(usize(4)).read() == b't' {
+        cls_id = 9
+    } else if len == usize(5) && name.read() == b's' && name.byte_add(usize(1)).read() == b'p' && name.byte_add(usize(2)).read() == b'a' && name.byte_add(usize(3)).read() == b'c' && name.byte_add(usize(4)).read() == b'e' {
+        cls_id = 10
+    } else if len == usize(5) && name.read() == b'u' && name.byte_add(usize(1)).read() == b'p' && name.byte_add(usize(2)).read() == b'p' && name.byte_add(usize(3)).read() == b'e' && name.byte_add(usize(4)).read() == b'r' {
+        cls_id = 11
+    } else if len == usize(6) && name.read() == b'x' && name.byte_add(usize(1)).read() == b'd' && name.byte_add(usize(2)).read() == b'i' && name.byte_add(usize(3)).read() == b'g' && name.byte_add(usize(4)).read() == b'i' && name.byte_add(usize(5)).read() == b't' {
+        cls_id = 12
+    } else {
+        return -1
+    }
+    mut c: i32 = 0
+    while c < 128 {
+        b := u8(c)
+        hit := if cls_id == 1 { re_is_alnum(b) }
+        else if cls_id == 2 { re_is_alpha(b) }
+        else if cls_id == 3 { re_is_blank(b) }
+        else if cls_id == 4 { re_is_cntrl(b) }
+        else if cls_id == 5 { re_is_digit(b) }
+        else if cls_id == 6 { re_is_graph(b) }
+        else if cls_id == 7 { re_is_lower(b) }
+        else if cls_id == 8 { re_is_print(b) }
+        else if cls_id == 9 { re_is_punct(b) }
+        else if cls_id == 10 { re_is_space(b) }
+        else if cls_id == 11 { re_is_upper(b) }
+        else { re_is_xdigit(b) }
+        if hit {
+            set_bitmap_bit(out_bits, b)
+        }
+        c = c.wrapping_add(1)
+    }
+    pi.write(end.wrapping_add(usize(2)))
+    0
+}
+
+@no_alloc
+unsafe fn parse_bracket_class(p: *const u8, pi: *mut usize, no_escape: bool, icase: bool, out_bits: *mut u8) -> i32 {
+    // Expects p[*pi] == '['. Populates 32-byte bitmap out_bits. Returns 0 or REG_EBRACK/REG_ECTYPE.
+    mut z: usize = 0
+    while z < usize(32) {
+        out_bits.byte_add(z).write(0)
+        z = z.wrapping_add(usize(1))
+    }
+    mut idx := pi.read().wrapping_add(usize(1))
+    mut neg := false
+    first := p.byte_add(idx).read()
+    if first == b'^' || first == b'!' {
+        neg = true
+        idx = idx.wrapping_add(usize(1))
+    }
+    mut first_char := true
+    while true {
+        mut ch := p.byte_add(idx).read()
+        if ch == 0 {
+            return REG_EBRACK
+        }
+        if ch == b']' && !first_char {
+            idx = idx.wrapping_add(usize(1))
+            break
+        }
+        first_char = false
+        if ch == b'[' && p.byte_add(idx.wrapping_add(usize(1))).read() == b':' {
+            mut ci := idx.wrapping_add(usize(2))
+            rc := match_posix_class_name(p, addr_of(&mut ci), out_bits)
+            if rc != 0 {
+                return REG_ECTYPE
+            }
+            idx = ci
+            continue
+        }
+        if ch == b'\\' && !no_escape {
+            nxt := p.byte_add(idx.wrapping_add(usize(1))).read()
+            if nxt != 0 {
+                ch = nxt
+                idx = idx.wrapping_add(usize(1))
+            }
+        }
+        idx = idx.wrapping_add(usize(1))
+        if p.byte_add(idx).read() == b'-' {
+            mut end_ch := p.byte_add(idx.wrapping_add(usize(1))).read()
+            if end_ch != 0 && end_ch != b']' {
+                idx = idx.wrapping_add(usize(1))
+                if end_ch == b'\\' && !no_escape {
+                    nxt2 := p.byte_add(idx.wrapping_add(usize(1))).read()
+                    if nxt2 != 0 {
+                        end_ch = nxt2
+                        idx = idx.wrapping_add(usize(1))
+                    }
+                }
+                idx = idx.wrapping_add(usize(1))
+                if i32(ch) > i32(end_ch) {
+                    return REG_ERANGE
+                }
+                mut cc := i32(ch)
+                while cc <= i32(end_ch) {
+                    b := u8(cc)
+                    set_bitmap_bit(out_bits, b)
+                    if icase {
+                        set_bitmap_bit(out_bits, re_lower(b))
+                        if b >= b'a' && b <= b'z' {
+                            set_bitmap_bit(out_bits, b.wrapping_sub(32))
+                        }
+                    }
+                    cc = cc.wrapping_add(1)
+                }
+                continue
+            }
+        }
+        set_bitmap_bit(out_bits, ch)
+        if icase {
+            set_bitmap_bit(out_bits, re_lower(ch))
+            if ch >= b'a' && ch <= b'z' {
+                set_bitmap_bit(out_bits, ch.wrapping_sub(32))
+            }
+        }
+    }
+    if neg {
+        mut k: usize = 0
+        while k < usize(32) {
+            out_bits.byte_add(k).write(out_bits.byte_add(k).read().bit_not())
+            k = k.wrapping_add(usize(1))
+        }
+    }
+    pi.write(idx)
+    0
+}
+
+// ============================================================================
+// fnmatch(3) — iterative backtracking, linear on single stars
+// ============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_fnmatch(pattern: *const u8, s: *const u8, flags: i32) -> i32 {
+    if pattern.is_null() || s.is_null() {
+        return FNM_NOMATCH
+    }
+    pathname := flags.bit_and(FNM_PATHNAME) != 0
+    no_escape := flags.bit_and(FNM_NOESCAPE) != 0
+    period := flags.bit_and(FNM_PERIOD) != 0
+    leading_dir := flags.bit_and(FNM_LEADING_DIR) != 0
+    icase := flags.bit_and(FNM_CASEFOLD) != 0
+
+    mut pi: usize = 0
+    mut si: usize = 0
+    mut star_p: usize = usize(0xffffffffffffffff)
+    mut star_s: usize = usize(0)
+
+    while true {
+        sc := s.byte_add(si).read()
+        pc := pattern.byte_add(pi).read()
+
+        if sc == 0 {
+            mut q := pi
+            while pattern.byte_add(q).read() == b'*' {
+                q = q.wrapping_add(usize(1))
+            }
+            if pattern.byte_add(q).read() == 0 {
+                return 0
+            }
+            return FNM_NOMATCH
+        }
+
+        if leading_dir && pc == 0 && sc == b'/' {
+            return 0
+        }
+
+        if pc == b'*' {
+            if period && sc == b'.' && (si == usize(0) || (pathname && s.byte_add(si.wrapping_sub(usize(1))).read() == b'/')) {
+                // '*' cannot match a leading '.' when FNM_PERIOD is set.
+                pi = pi.wrapping_add(usize(1))
+                continue
+            }
+            star_p = pi
+            star_s = si
+            pi = pi.wrapping_add(usize(1))
+            continue
+        }
+
+        mut matched := false
+        mut next_p := pi
+        if pc == b'?' {
+            if !(pathname && sc == b'/') && !(period && sc == b'.' && (si == usize(0) || (pathname && s.byte_add(si.wrapping_sub(usize(1))).read() == b'/'))) {
+                matched = true
+                next_p = pi.wrapping_add(usize(1))
+            }
+        } else if pc == b'[' {
+            if !(pathname && sc == b'/') && !(period && sc == b'.' && (si == usize(0) || (pathname && s.byte_add(si.wrapping_sub(usize(1))).read() == b'/'))) {
+                mut bits: [u8; 32] = [0; 32]
+                mut bp := pi
+                if parse_bracket_class(pattern, addr_of(&mut bp), no_escape, icase, addr_of_mut(bits[0])) == 0 {
+                    if get_bitmap_bit(addr_of(&bits[0]), sc) {
+                        matched = true
+                        next_p = bp
+                    }
+                } else if byte_eq(pc, sc, icase) {
+                    matched = true
+                    next_p = pi.wrapping_add(usize(1))
+                }
+            }
+        } else if pc == b'\\' && !no_escape {
+            lit := pattern.byte_add(pi.wrapping_add(usize(1))).read()
+            if lit != 0 && byte_eq(lit, sc, icase) {
+                matched = true
+                next_p = pi.wrapping_add(usize(2))
+            }
+        } else if pc != 0 && byte_eq(pc, sc, icase) {
+            matched = true
+            next_p = pi.wrapping_add(usize(1))
+        }
+
+        if matched {
+            pi = next_p
+            si = si.wrapping_add(usize(1))
+            continue
+        }
+
+        if star_p != usize(0xffffffffffffffff) {
+            star_ch := s.byte_add(star_s).read()
+            if pathname && star_ch == b'/' {
+                return FNM_NOMATCH
+            }
+            star_s = star_s.wrapping_add(usize(1))
+            si = star_s
+            pi = star_p.wrapping_add(usize(1))
+            continue
+        }
+        return FNM_NOMATCH
+    }
+    FNM_NOMATCH
+}
+
+// ============================================================================
+// POSIX regex engine — Pike/Thompson NFA bytecode VM
+// ============================================================================
+
+const OP_MATCH: u8 = 0
+const OP_LIT: u8 = 1
+const OP_ANY: u8 = 2
+const OP_CLASS: u8 = 3
+const OP_BOL: u8 = 4
+const OP_EOL: u8 = 5
+const OP_SPLIT: u8 = 6 // out1 preferred, out2 fallback
+const OP_JMP: u8 = 7
+const OP_SAVE: u8 = 8 // arg = capture slot (0..19)
+
+const MAX_INSTS: i32 = 512
+const MAX_CLASSES: i32 = 64
+const MAX_GROUPS: i32 = 10
+const MAX_SLOTS: i32 = 20
+
+@repr(C)
+struct ReInst {
+    op: u8,
+    arg: u8,
+    out1: i16,
+    out2: i16,
+    pad: i16,
+}
+
+@repr(C)
+struct ReProg {
+    ninst: i32,
+    nclass: i32,
+    ngroup: i32,
+    cflags: i32,
+    insts: [ReInst; 512],
+    classes: [u8; 2048], // 64 * 32-byte bitmaps
+}
+
+@repr(C)
+struct ReParser {
+    p: *const u8,
+    pos: usize,
+    cflags: i32,
+    err: i32,
+    prog: *mut ReProg,
+}
+
+@repr(C)
+struct ReFrag {
+    start: i32,
+    out_head: i32, // packed patch list index into inst.out1/out2? Simpler: patch_list[]
+}
+
+// We store patch lists using a tiny stack/mmap array inside compiler context.
+@repr(C)
+struct ReCompileCtx {
+    p: *const u8,
+    pos: usize,
+    cflags: i32,
+    err: i32,
+    ngroup: i32,
+    prog: *mut ReProg,
+}
+
+@no_alloc
+unsafe fn re_emit(ctx: *mut ReCompileCtx, op: u8, arg: u8, out1: i32, out2: i32) -> i32 {
+    pr := ctx.prog
+    if pr.ninst >= MAX_INSTS {
+        ctx.err = REG_ESPACE
+        return -1
+    }
+    id := pr.ninst
+    pr.ninst = id.wrapping_add(1)
+    ins := addr_of_mut(pr.insts[id])
+    ins.op = op
+    ins.arg = arg
+    ins.out1 = i16(out1)
+    ins.out2 = i16(out2)
+    ins.pad = 0
+    id
+}
+
+// Copy a compiled slice [start, end) to allow clean bounded `{m,n}` repetition expansion!
+@no_alloc
+unsafe fn re_clone_range(ctx: *mut ReCompileCtx, src_start: i32, src_end: i32) -> i32 {
+    pr := ctx.prog
+    count := src_end.wrapping_sub(src_start)
+    if count <= 0 {
+        return pr.ninst
+    }
+    if pr.ninst.wrapping_add(count) > MAX_INSTS {
+        ctx.err = REG_ESPACE
+        return -1
+    }
+    dst_base := pr.ninst
+    delta := dst_base.wrapping_sub(src_start)
+    mut i: i32 = 0
+    while i < count {
+        s := addr_of(&pr.insts[src_start.wrapping_add(i)])
+        d := addr_of_mut(pr.insts[dst_base.wrapping_add(i)])
+        d.op = s.op
+        d.arg = s.arg
+        o1 := i32(s.out1)
+        o2 := i32(s.out2)
+        d.out1 = if o1 >= src_start && o1 < src_end { i16(o1.wrapping_add(delta)) } else if o1 == src_end { i16(dst_base.wrapping_add(count)) } else { s.out1 }
+        d.out2 = if o2 >= src_start && o2 < src_end { i16(o2.wrapping_add(delta)) } else if o2 == src_end { i16(dst_base.wrapping_add(count)) } else { s.out2 }
+        d.pad = 0
+        i = i.wrapping_add(1)
+    }
+    pr.ninst = dst_base.wrapping_add(count)
+    dst_base
+}
+
+@no_alloc
+unsafe fn re_parse_uint(ctx: *mut ReCompileCtx, out: *mut i32) -> bool {
+    mut any := false
+    mut v: i32 = 0
+    while true {
+        b := ctx.p.byte_add(ctx.pos).read()
+        if !re_is_digit(b) {
+            break
+        }
+        any = true
+        if v < 1000 {
+            v = v.wrapping_mul(10).wrapping_add(i32(b.wrapping_sub(b'0')))
+        }
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+    }
+    out.write(v)
+    any
+}
+
+@no_alloc
+unsafe fn re_add_class(ctx: *mut ReCompileCtx, bits: *const u8) -> i32 {
+    pr := ctx.prog
+    if pr.nclass >= MAX_CLASSES {
+        ctx.err = REG_ESPACE
+        return -1
+    }
+    cid := pr.nclass
+    pr.nclass = cid.wrapping_add(1)
+    dst := addr_of_mut(pr.classes[0]).byte_add(usize(cid).wrapping_mul(usize(32)))
+    local_memcpy(dst, bits, usize(32))
+    cid
+}
+
+@no_alloc
+unsafe fn re_parse_shorthand(ctx: *mut ReCompileCtx, ch: u8) -> i32 {
+    mut bits: [u8; 32] = [0; 32]
+    neg := ch == b'D' || ch == b'W' || ch == b'S'
+    mut c: i32 = 0
+    while c < 128 {
+        b := u8(c)
+        hit := if ch == b'd' || ch == b'D' { re_is_digit(b) }
+        else if ch == b'w' || ch == b'W' { re_is_word(b) }
+        else { re_is_space(b) }
+        if hit {
+            set_bitmap_bit(addr_of_mut(bits[0]), b)
+        }
+        c = c.wrapping_add(1)
+    }
+    if neg {
+        mut k: i32 = 0
+        while k < 32 {
+            bits[k] = bits[k].bit_not()
+            k = k.wrapping_add(1)
+        }
+    }
+    cid := re_add_class(ctx, addr_of(&bits[0]))
+    if cid < 0 { return -1 }
+    re_emit(ctx, OP_CLASS, u8(cid), ctx.prog.ninst.wrapping_add(1), -1)
+}
+
+@no_alloc
+unsafe fn re_parse_atom(ctx: *mut ReCompileCtx) -> bool {
+    pr := ctx.prog
+    ere := ctx.cflags.bit_and(REG_EXTENDED) != 0
+    icase := ctx.cflags.bit_and(REG_ICASE) != 0
+    ch := ctx.p.byte_add(ctx.pos).read()
+    if ch == 0 {
+        return false
+    }
+    if ch == b'^' {
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        _ := re_emit(ctx, OP_BOL, 0, pr.ninst.wrapping_add(1), -1)
+        return ctx.err == 0
+    }
+    if ch == b'$' {
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        _ := re_emit(ctx, OP_EOL, 0, pr.ninst.wrapping_add(1), -1)
+        return ctx.err == 0
+    }
+    if ch == b'.' {
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        _ := re_emit(ctx, OP_ANY, 0, pr.ninst.wrapping_add(1), -1)
+        return ctx.err == 0
+    }
+    if ch == b'[' {
+        mut bits: [u8; 32] = [0; 32]
+        mut bp := ctx.pos
+        rc := parse_bracket_class(ctx.p, addr_of(&mut bp), true, icase, addr_of_mut(bits[0]))
+        if rc != 0 {
+            ctx.err = rc
+            return false
+        }
+        ctx.pos = bp
+        cid := re_add_class(ctx, addr_of(&bits[0]))
+        if cid < 0 { return false }
+        _ := re_emit(ctx, OP_CLASS, u8(cid), pr.ninst.wrapping_add(1), -1)
+        return ctx.err == 0
+    }
+    if ere && ch == b'(' {
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        mut gid: i32 = -1
+        if ctx.ngroup < MAX_GROUPS {
+            gid = ctx.ngroup
+            ctx.ngroup = gid.wrapping_add(1)
+            _ := re_emit(ctx, OP_SAVE, u8(gid.wrapping_mul(2)), pr.ninst.wrapping_add(1), -1)
+        }
+        if !re_parse_alt(ctx) && ctx.err != 0 { return false }
+        if ctx.p.byte_add(ctx.pos).read() != b')' {
+            ctx.err = REG_EPAREN
+            return false
+        }
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        if gid >= 0 {
+            _ := re_emit(ctx, OP_SAVE, u8(gid.wrapping_mul(2).wrapping_add(1)), pr.ninst.wrapping_add(1), -1)
+        }
+        return ctx.err == 0
+    }
+    if ere && (ch == b'*' || ch == b'+' || ch == b'?' || ch == b'{') {
+        ctx.err = REG_BADRPT
+        return false
+    }
+    if ch == b'\\' {
+        nxt := ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read()
+        if nxt == 0 {
+            ctx.err = REG_EESCAPE
+            return false
+        }
+        if !ere && nxt == b'(' {
+            ctx.pos = ctx.pos.wrapping_add(usize(2))
+            mut gid: i32 = -1
+            if ctx.ngroup < MAX_GROUPS {
+                gid = ctx.ngroup
+                ctx.ngroup = gid.wrapping_add(1)
+                _ := re_emit(ctx, OP_SAVE, u8(gid.wrapping_mul(2)), pr.ninst.wrapping_add(1), -1)
+            }
+            if !re_parse_alt(ctx) && ctx.err != 0 { return false }
+            if ctx.p.byte_add(ctx.pos).read() != b'\\' || ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read() != b')' {
+                ctx.err = REG_EPAREN
+                return false
+            }
+            ctx.pos = ctx.pos.wrapping_add(usize(2))
+            if gid >= 0 {
+                _ := re_emit(ctx, OP_SAVE, u8(gid.wrapping_mul(2).wrapping_add(1)), pr.ninst.wrapping_add(1), -1)
+            }
+            return ctx.err == 0
+        }
+        ctx.pos = ctx.pos.wrapping_add(usize(2))
+        if nxt == b'd' || nxt == b'D' || nxt == b'w' || nxt == b'W' || nxt == b's' || nxt == b'S' {
+            _ := re_parse_shorthand(ctx, nxt)
+            return ctx.err == 0
+        }
+        lit := if nxt == b'n' { b'\n' } else if nxt == b't' { b'\t' } else if nxt == b'r' { b'\r' } else { nxt }
+        lit2 := if icase { re_lower(lit) } else { lit }
+        _ := re_emit(ctx, OP_LIT, lit2, pr.ninst.wrapping_add(1), -1)
+        return ctx.err == 0
+    }
+    ctx.pos = ctx.pos.wrapping_add(usize(1))
+    lit := if icase { re_lower(ch) } else { ch }
+    _ := re_emit(ctx, OP_LIT, lit, pr.ninst.wrapping_add(1), -1)
+    ctx.err == 0
+}
+
+@no_alloc
+unsafe fn re_shift_block_forward(pr: *mut ReProg, start: i32, end: i32, shift: i32) {
+    mut i := end.wrapping_sub(1)
+    while i >= start {
+        s := addr_of(&pr.insts[i])
+        d := addr_of_mut(pr.insts[i.wrapping_add(shift)])
+        d.op = s.op
+        d.arg = s.arg
+        o1 := i32(s.out1)
+        o2 := i32(s.out2)
+        d.out1 = if o1 >= 0 { i16(o1.wrapping_add(shift)) } else { s.out1 }
+        d.out2 = if o2 >= 0 { i16(o2.wrapping_add(shift)) } else { s.out2 }
+        d.pad = 0
+        i = i.wrapping_sub(1)
+    }
+}
+
+@no_alloc
+unsafe fn re_parse_piece(ctx: *mut ReCompileCtx) -> bool {
+    pr := ctx.prog
+    ere := ctx.cflags.bit_and(REG_EXTENDED) != 0
+    atom_start := pr.ninst
+    if !re_parse_atom(ctx) {
+        return false
+    }
+    atom_end := pr.ninst
+    if atom_end == atom_start {
+        return true
+    }
+
+    // Check quantifier
+    ch := ctx.p.byte_add(ctx.pos).read()
+    nxt := if ch == b'\\' { ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read() } else { u8(0) }
+
+    mut qkind: i32 = 0 // 1=*, 2=+, 3=?, 4={m,n}
+    mut consume: usize = usize(0)
+    if ch == b'*' {
+        qkind = 1
+        consume = usize(1)
+    } else if ere && ch == b'+' {
+        qkind = 2
+        consume = usize(1)
+    } else if !ere && ch == b'\\' && nxt == b'+' {
+        qkind = 2
+        consume = usize(2)
+    } else if ere && ch == b'?' {
+        qkind = 3
+        consume = usize(1)
+    } else if !ere && ch == b'\\' && nxt == b'?' {
+        qkind = 3
+        consume = usize(2)
+    } else if ere && ch == b'{' {
+        qkind = 4
+        consume = usize(1)
+    } else if !ere && ch == b'\\' && nxt == b'{' {
+        qkind = 4
+        consume = usize(2)
+    }
+
+    if qkind == 0 {
+        return true
+    }
+
+    ctx.pos = ctx.pos.wrapping_add(consume)
+    if qkind == 1 {
+        // atom* => SPLIT(atom_start+1, atom_end+2), <atom>, JMP(atom_start)
+        if pr.ninst.wrapping_add(2) > MAX_INSTS { ctx.err = REG_ESPACE; return false }
+        re_shift_block_forward(pr, atom_start, atom_end, 1)
+        pr.ninst = atom_end.wrapping_add(1)
+        jmp_id := re_emit(ctx, OP_JMP, 0, atom_start, -1)
+        // Patch internal edges that pointed to shifted atom_end+1 -> jmp_id
+        mut k := atom_start.wrapping_add(1)
+        while k < jmp_id {
+            ins := addr_of_mut(pr.insts[k])
+            if i32(ins.out1) == atom_end.wrapping_add(1) { ins.out1 = i16(jmp_id) }
+            if i32(ins.out2) == atom_end.wrapping_add(1) { ins.out2 = i16(jmp_id) }
+            k = k.wrapping_add(1)
+        }
+        sp := addr_of_mut(pr.insts[atom_start])
+        sp.op = OP_SPLIT
+        sp.arg = 0
+        sp.out1 = i16(atom_start.wrapping_add(1))
+        sp.out2 = i16(pr.ninst)
+        sp.pad = 0
+        return true
+    }
+    if qkind == 2 {
+        // atom+ => <atom>, SPLIT(atom_start, after)
+        after := pr.ninst.wrapping_add(1)
+        _ := re_emit(ctx, OP_SPLIT, 0, atom_start, after)
+        return ctx.err == 0
+    }
+    if qkind == 3 {
+        // atom? => SPLIT(atom_start+1, after), <atom>
+        if pr.ninst.wrapping_add(1) > MAX_INSTS { ctx.err = REG_ESPACE; return false }
+        re_shift_block_forward(pr, atom_start, atom_end, 1)
+        pr.ninst = atom_end.wrapping_add(1)
+        sp := addr_of_mut(pr.insts[atom_start])
+        sp.op = OP_SPLIT
+        sp.arg = 0
+        sp.out1 = i16(atom_start.wrapping_add(1))
+        sp.out2 = i16(pr.ninst)
+        sp.pad = 0
+        return true
+    }
+
+    // Bounded repetition {m}, {m,}, {m,n}
+    mut min_r: i32 = 0
+    if !re_parse_uint(ctx, addr_of(&mut min_r)) {
+        ctx.err = REG_BADBR
+        return false
+    }
+    mut max_r := min_r
+    mut unbounded := false
+    if ctx.p.byte_add(ctx.pos).read() == b',' {
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        b_next := ctx.p.byte_add(ctx.pos).read()
+        if (ere && b_next == b'}') || (!ere && b_next == b'\\' && ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read() == b'}') {
+            unbounded = true
+        } else if !re_parse_uint(ctx, addr_of(&mut max_r)) {
+            ctx.err = REG_BADBR
+            return false
+        }
+    }
+    if ere {
+        if ctx.p.byte_add(ctx.pos).read() != b'}' { ctx.err = REG_EBRACE; return false }
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+    } else {
+        if ctx.p.byte_add(ctx.pos).read() != b'\\' || ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read() != b'}' { ctx.err = REG_EBRACE; return false }
+        ctx.pos = ctx.pos.wrapping_add(usize(2))
+    }
+    if (!unbounded && max_r < min_r) || min_r > 255 || (!unbounded && max_r > 255) {
+        ctx.err = REG_BADBR
+        return false
+    }
+
+    // Save raw atom template cleanly by temporarily keeping [atom_start, atom_end)
+    if min_r == 0 && !unbounded && max_r == 0 {
+        // Drop atom completely: replace with JMP to atom_end
+        pr.ninst = atom_start
+        return true
+    }
+
+    if min_r == 0 && unbounded {
+        // Equivalent to atom*
+        if pr.ninst.wrapping_add(2) > MAX_INSTS { ctx.err = REG_ESPACE; return false }
+        re_shift_block_forward(pr, atom_start, atom_end, 1)
+        pr.ninst = atom_end.wrapping_add(1)
+        jmp_id := re_emit(ctx, OP_JMP, 0, atom_start, -1)
+        mut k := atom_start.wrapping_add(1)
+        while k < jmp_id {
+            ins := addr_of_mut(pr.insts[k])
+            if i32(ins.out1) == atom_end.wrapping_add(1) { ins.out1 = i16(jmp_id) }
+            if i32(ins.out2) == atom_end.wrapping_add(1) { ins.out2 = i16(jmp_id) }
+            k = k.wrapping_add(1)
+        }
+        sp := addr_of_mut(pr.insts[atom_start])
+        sp.op = OP_SPLIT
+        sp.arg = 0
+        sp.out1 = i16(atom_start.wrapping_add(1))
+        sp.out2 = i16(pr.ninst)
+        sp.pad = 0
+        return true
+    }
+
+    // Need at least 1 copy (already present) when min_r >= 1, else 0 required + optional/unbounded.
+    mut required_done: i32 = 1
+    if min_r == 0 {
+        // Convert initial atom to optional atom? (max_r >= 1 since min==0,max==0 returned above).
+        // Save atom slice to clone extra optionals first!
+        if pr.ninst.wrapping_add(1) > MAX_INSTS { ctx.err = REG_ESPACE; return false }
+        re_shift_block_forward(pr, atom_start, atom_end, 1)
+        pr.ninst = atom_end.wrapping_add(1)
+        sp := addr_of_mut(pr.insts[atom_start])
+        sp.op = OP_SPLIT
+        sp.arg = 0
+        sp.out1 = i16(atom_start.wrapping_add(1))
+        sp.out2 = i16(pr.ninst)
+        sp.pad = 0
+        mut opt_i: i32 = 1
+        while opt_i < max_r {
+            cstart := re_clone_range(ctx, atom_start, atom_end.wrapping_add(1))
+            if cstart < 0 { return false }
+            opt_i = opt_i.wrapping_add(1)
+        }
+        return true
+    }
+
+    while required_done < min_r {
+        if re_clone_range(ctx, atom_start, atom_end) < 0 { return false }
+        required_done = required_done.wrapping_add(1)
+    }
+    if unbounded {
+        // Append atom* after the min_r required copies
+        star_pos := pr.ninst
+        sp_id := re_emit(ctx, OP_SPLIT, 0, star_pos.wrapping_add(1), -1)
+        if sp_id < 0 { return false }
+        if re_clone_range(ctx, atom_start, atom_end) < 0 { return false }
+        _ := re_emit(ctx, OP_JMP, 0, sp_id, -1)
+        if ctx.err != 0 { return false }
+        addr_of_mut(pr.insts[sp_id]).out2 = i16(pr.ninst)
+        return true
+    }
+    mut extra := min_r
+    while extra < max_r {
+        sp_id := re_emit(ctx, OP_SPLIT, 0, pr.ninst.wrapping_add(1), -1)
+        if sp_id < 0 { return false }
+        if re_clone_range(ctx, atom_start, atom_end) < 0 { return false }
+        addr_of_mut(pr.insts[sp_id]).out2 = i16(pr.ninst)
+        extra = extra.wrapping_add(1)
+    }
+    true
+}
+
+@no_alloc
+unsafe fn re_parse_concat(ctx: *mut ReCompileCtx) -> bool {
+    ere := ctx.cflags.bit_and(REG_EXTENDED) != 0
+    while true {
+        ch := ctx.p.byte_add(ctx.pos).read()
+        if ch == 0 { break }
+        if ere && (ch == b'|' || ch == b')') { break }
+        if !ere && ch == b'\\' {
+            nxt := ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read()
+            if nxt == b'|' || nxt == b')' { break }
+        }
+        if !re_parse_piece(ctx) {
+            return ctx.err == 0
+        }
+    }
+    ctx.err == 0
+}
+
+@no_alloc
+unsafe fn re_parse_alt(ctx: *mut ReCompileCtx) -> bool {
+    pr := ctx.prog
+    ere := ctx.cflags.bit_and(REG_EXTENDED) != 0
+    branch_start := pr.ninst
+    if !re_parse_concat(ctx) { return false }
+
+    mut has_alt := false
+    ch := ctx.p.byte_add(ctx.pos).read()
+    if ere && ch == b'|' {
+        has_alt = true
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+    } else if !ere && ch == b'\\' && ctx.p.byte_add(ctx.pos.wrapping_add(usize(1))).read() == b'|' {
+        has_alt = true
+        ctx.pos = ctx.pos.wrapping_add(usize(2))
+    }
+    if !has_alt {
+        return true
+    }
+
+    // Rewrite [branch_start, branch_end) to SPLIT(branch_start+1, right_start), <left>, JMP(end), <right>
+    branch_end := pr.ninst
+    if pr.ninst.wrapping_add(2) > MAX_INSTS { ctx.err = REG_ESPACE; return false }
+    re_shift_block_forward(pr, branch_start, branch_end, 1)
+    pr.ninst = branch_end.wrapping_add(1)
+    jmp_id := re_emit(ctx, OP_JMP, 0, -1, -1)
+    if jmp_id < 0 { return false }
+    // Patch internal edges that targeted shifted branch_end+1 -> jmp_id
+    mut k := branch_start.wrapping_add(1)
+    while k < jmp_id {
+        ins := addr_of_mut(pr.insts[k])
+        if i32(ins.out1) == branch_end.wrapping_add(1) { ins.out1 = i16(jmp_id) }
+        if i32(ins.out2) == branch_end.wrapping_add(1) { ins.out2 = i16(jmp_id) }
+        k = k.wrapping_add(1)
+    }
+    right_start := pr.ninst
+    sp := addr_of_mut(pr.insts[branch_start])
+    sp.op = OP_SPLIT
+    sp.arg = 0
+    sp.out1 = i16(branch_start.wrapping_add(1))
+    sp.out2 = i16(right_start)
+    sp.pad = 0
+    if !re_parse_alt(ctx) { return false }
+    addr_of_mut(pr.insts[jmp_id]).out1 = i16(pr.ninst)
+    true
+}
+
+pub unsafe fn dlibc_regcomp(preg: *mut DlibcRegexT, pattern: *const u8, cflags: i32) -> i32 {
+    if preg.is_null() || pattern.is_null() {
+        return REG_BADPAT
+    }
+    preg.re_nsub = usize(0)
+    preg.internal = ffi.null_mut<u8>()
+
+    page_sz := size_of(ReProg)
+    mem := os.os_mmap(ffi.null_mut<u8>(), page_sz, ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
+    if mem.addr() == ty.MAP_FAILED_ADDR {
+        return REG_ESPACE
+    }
+    pr := mem.cast<ReProg>()
+    pr.ninst = 0
+    pr.nclass = 0
+    pr.ngroup = 1 // group 0 = full match
+    pr.cflags = cflags
+
+    mut ctx := ReCompileCtx {
+        p: pattern,
+        pos: usize(0),
+        cflags: cflags,
+        err: 0,
+        ngroup: 1,
+        prog: pr,
+    }
+    _ := re_emit(addr_of_mut(ctx), OP_SAVE, 0, 1, -1)
+    ok := re_parse_alt(addr_of_mut(ctx))
+    if !ok || ctx.err != 0 || pattern.byte_add(ctx.pos).read() != 0 {
+        code := if ctx.err != 0 { ctx.err } else { REG_EPAREN }
+        _ := os.os_munmap(mem, page_sz)
+        return code
+    }
+    _ := re_emit(addr_of_mut(ctx), OP_SAVE, 1, pr.ninst.wrapping_add(1), -1)
+    _ := re_emit(addr_of_mut(ctx), OP_MATCH, 0, -1, -1)
+    if ctx.err != 0 {
+        code := ctx.err
+        _ := os.os_munmap(mem, page_sz)
+        return code
+    }
+    pr.ngroup = ctx.ngroup
+    preg.re_nsub = usize(ctx.ngroup.wrapping_sub(1))
+    preg.internal = mem
+    0
+}
+
+@repr(C)
+struct ReThread {
+    pc: i32,
+    pad: i32,
+    saves: [isize; 20],
+}
+
+@repr(C)
+struct ReThreadList {
+    n: i32,
+    pad: i32,
+    seen: [i32; 512],
+    threads: [ReThread; 512],
+}
+
+@no_alloc
+unsafe fn re_add_thread(pr: *const ReProg, list: *mut ReThreadList, gen: i32, pc: i32, saves: *const isize, s: *const u8, pos: usize, slen: usize, eflags: i32) {
+    if pc < 0 || pc >= pr.ninst {
+        return
+    }
+    if list.seen[pc] == gen {
+        return
+    }
+    list.seen[pc] = gen
+    ins := addr_of(&pr.insts[pc])
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+    if ins.op == OP_JMP {
+        re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_SPLIT {
+        re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+        re_add_thread(pr, list, gen, i32(ins.out2), saves, s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_SAVE {
+        mut tmp: [isize; 20] = [-1; 20]
+        mut k: i32 = 0
+        while k < MAX_SLOTS {
+            tmp[k] = saves.add(usize(k)).read()
+            k = k.wrapping_add(1)
+        }
+        slot := i32(ins.arg)
+        if slot >= 0 && slot < MAX_SLOTS {
+            tmp[slot] = pos.cast_signed()
+        }
+        re_add_thread(pr, list, gen, i32(ins.out1), addr_of(&tmp[0]), s, pos, slen, eflags)
+        return
+    }
+    if ins.op == OP_BOL {
+        at_bol := (pos == usize(0) && eflags.bit_and(REG_NOTBOL) == 0) || (nl && pos > usize(0) && s.byte_add(pos.wrapping_sub(usize(1))).read() == b'\n')
+        if at_bol {
+            re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+        }
+        return
+    }
+    if ins.op == OP_EOL {
+        at_eol := (pos == slen && eflags.bit_and(REG_NOTEOL) == 0) || (nl && pos < slen && s.byte_add(pos).read() == b'\n')
+        if at_eol {
+            re_add_thread(pr, list, gen, i32(ins.out1), saves, s, pos, slen, eflags)
+        }
+        return
+    }
+    if list.n >= MAX_INSTS {
+        return
+    }
+    ti := list.n
+    list.n = ti.wrapping_add(1)
+    th := addr_of_mut(list.threads[ti])
+    th.pc = pc
+    th.pad = 0
+    mut k: i32 = 0
+    while k < MAX_SLOTS {
+        th.saves[k] = saves.add(usize(k)).read()
+        k = k.wrapping_add(1)
+    }
+}
+
+pub unsafe fn dlibc_regexec(preg: *const DlibcRegexT, s: *const u8, nmatch: usize, pmatch: *mut DlibcRegmatchT, eflags: i32) -> i32 {
+    if preg.is_null() || preg.internal.is_null() || s.is_null() {
+        return REG_NOMATCH
+    }
+    pr := preg.internal.cast<ReProg>()
+    slen := local_strlen(s)
+    icase := pr.cflags.bit_and(REG_ICASE) != 0
+    nl := pr.cflags.bit_and(REG_NEWLINE) != 0
+
+    // Allocate two thread lists via os_mmap (zero stack blowup, zero Dunder heap alloc).
+    ws_sz := size_of(ReThreadList).wrapping_mul(usize(2))
+    ws := os.os_mmap(ffi.null_mut<u8>(), ws_sz, ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
+    if ws.addr() == ty.MAP_FAILED_ADDR {
+        return REG_ESPACE
+    }
+    mut cur := ws.cast<ReThreadList>()
+    mut nxt := ws.byte_add(size_of(ReThreadList)).cast<ReThreadList>()
+
+    mut best_saves: [isize; 20] = [-1; 20]
+    mut matched := false
+    mut gen: i32 = 0
+
+    mut start_pos: usize = usize(0)
+    while start_pos <= slen && !matched {
+        cur.n = 0
+        gen = gen.wrapping_add(1)
+        mut init_saves: [isize; 20] = [-1; 20]
+        re_add_thread(pr.cast_const(), cur, gen, 0, addr_of(&init_saves[0]), s, start_pos, slen, eflags)
+
+        mut pos := start_pos
+        while pos <= slen && cur.n > 0 {
+            nxt.n = 0
+            gen = gen.wrapping_add(1)
+            ch := if pos < slen { s.byte_add(pos).read() } else { u8(0) }
+            mut ti: i32 = 0
+            while ti < cur.n {
+                th := addr_of(&cur.threads[ti])
+                ins := addr_of(&pr.insts[th.pc])
+                if ins.op == OP_MATCH {
+                    matched = true
+                    mut k: i32 = 0
+                    while k < MAX_SLOTS {
+                        best_saves[k] = th.saves[k]
+                        k = k.wrapping_add(1)
+                    }
+                    // Leftmost-first: stop scanning lower-priority threads at this position.
+                    break
+                }
+                if pos < slen {
+                    mut hit := false
+                    if ins.op == OP_LIT {
+                        hit = byte_eq(ins.arg, ch, icase)
+                    } else if ins.op == OP_ANY {
+                        hit = !(nl && ch == b'\n')
+                    } else if ins.op == OP_CLASS {
+                        bmp := addr_of(&pr.classes[0]).byte_add(usize(ins.arg).wrapping_mul(usize(32)))
+                        hit = get_bitmap_bit(bmp, ch)
+                    }
+                    if hit {
+                        re_add_thread(pr.cast_const(), nxt, gen, i32(ins.out1), addr_of(&th.saves[0]), s, pos.wrapping_add(usize(1)), slen, eflags)
+                    }
+                }
+                ti = ti.wrapping_add(1)
+            }
+            tmp := cur
+            cur = nxt
+            nxt = tmp
+            pos = pos.wrapping_add(usize(1))
+        }
+        start_pos = start_pos.wrapping_add(usize(1))
+    }
+
+    _ := os.os_munmap(ws, ws_sz)
+    if !matched {
+        return REG_NOMATCH
+    }
+    if pr.cflags.bit_and(REG_NOSUB) == 0 && !pmatch.is_null() {
+        mut i: usize = 0
+        while i < nmatch {
+            if i < usize(pr.ngroup) {
+                pmatch.add(i).rm_so = best_saves[i32(i.wrapping_mul(usize(2)))]
+                pmatch.add(i).rm_eo = best_saves[i32(i.wrapping_mul(usize(2)).wrapping_add(usize(1)))]
+            } else {
+                pmatch.add(i).rm_so = isize(-1)
+                pmatch.add(i).rm_eo = isize(-1)
+            }
+            i = i.wrapping_add(1)
+        }
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_regerror(errcode: i32, preg: *const DlibcRegexT, errbuf: *mut u8, errbuf_size: usize) -> usize {
+    _ := preg
+    msg := if errcode == 0 { c"No error".as_ptr().cast<u8>() }
+    else if errcode == REG_NOMATCH { c"No match".as_ptr().cast<u8>() }
+    else if errcode == REG_BADPAT { c"Invalid regular expression".as_ptr().cast<u8>() }
+    else if errcode == REG_ECOLLATE { c"Invalid collating element".as_ptr().cast<u8>() }
+    else if errcode == REG_ECTYPE { c"Invalid character class name".as_ptr().cast<u8>() }
+    else if errcode == REG_EESCAPE { c"Trailing backslash".as_ptr().cast<u8>() }
+    else if errcode == REG_ESUBREG { c"Invalid back reference".as_ptr().cast<u8>() }
+    else if errcode == REG_EBRACK { c"Unmatched [ or [^".as_ptr().cast<u8>() }
+    else if errcode == REG_EPAREN { c"Unmatched ( or )".as_ptr().cast<u8>() }
+    else if errcode == REG_EBRACE { c"Unmatched {".as_ptr().cast<u8>() }
+    else if errcode == REG_BADBR { c"Invalid content of {}".as_ptr().cast<u8>() }
+    else if errcode == REG_ERANGE { c"Invalid range end".as_ptr().cast<u8>() }
+    else if errcode == REG_ESPACE { c"Out of memory".as_ptr().cast<u8>() }
+    else if errcode == REG_BADRPT { c"Invalid preceding regular expression".as_ptr().cast<u8>() }
+    else { c"Unknown regex error".as_ptr().cast<u8>() }
+    mlen := local_strlen(msg)
+    if !errbuf.is_null() && errbuf_size > usize(0) {
+        copy_n := if mlen < errbuf_size { mlen } else { errbuf_size.wrapping_sub(usize(1)) }
+        local_memcpy(errbuf, msg, copy_n)
+        errbuf.byte_add(copy_n).write(0)
+    }
+    mlen.wrapping_add(usize(1))
+}
+
+pub unsafe fn dlibc_regfree(preg: *mut DlibcRegexT) {
+    if preg.is_null() || preg.internal.is_null() {
+        return
+    }
+    _ := os.os_munmap(preg.internal, size_of(ReProg))
+    preg.internal = ffi.null_mut<u8>()
+    preg.re_nsub = usize(0)
+}
+
+// ============================================================================
+// glob(3) / globfree(3) — single mmap arena with header at pathv - 16
+// ============================================================================
+
+const GLOB_ARENA_SZ: usize = 131072 // 128 KiB
+const GLOB_MAX_PATHS: usize = 1024
+
+@repr(C)
+struct GlobHdr {
+    magic: u64,
+    arena_sz: usize,
+}
+
+@no_alloc
+unsafe fn has_glob_meta(s: *const u8, no_escape: bool) -> bool {
+    mut i: usize = 0
+    while true {
+        b := s.byte_add(i).read()
+        if b == 0 { return false }
+        if b == b'\\' && !no_escape {
+            i = i.wrapping_add(usize(1))
+            if s.byte_add(i).read() == 0 { return false }
+        } else if b == b'*' || b == b'?' || b == b'[' {
+            return true
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    false
+}
+
+pub unsafe fn dlibc_glob(pattern: *const u8, flags: i32, errfunc: *const u8, pglob: *mut DlibcGlobT) -> i32 {
+    _ := errfunc
+    if pattern.is_null() || pglob.is_null() {
+        return GLOB_NOMATCH
+    }
+    no_escape := flags.bit_and(GLOB_NOESCAPE) != 0
+    offs := if flags.bit_and(GLOB_DOOFFS) != 0 { pglob.gl_offs } else { usize(0) }
+    mark := flags.bit_and(GLOB_MARK) != 0
+    nosort := flags.bit_and(GLOB_NOSORT) != 0
+    nocheck := flags.bit_and(GLOB_NOCHECK) != 0
+    period := flags.bit_and(GLOB_PERIOD) != 0
+
+    // Split pattern into directory prefix and basename pattern.
+    plen := local_strlen(pattern)
+    mut last_slash: isize = isize(-1)
+    mut i: usize = usize(0)
+    while i < plen {
+        if pattern.byte_add(i).read() == b'/' {
+            last_slash = i.cast_signed()
+        }
+        i = i.wrapping_add(usize(1))
+    }
+
+    arena := os.os_mmap(ffi.null_mut<u8>(), GLOB_ARENA_SZ, ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
+    if arena.addr() == ty.MAP_FAILED_ADDR {
+        return GLOB_NOSPACE
+    }
+    hdr := arena.cast<GlobHdr>()
+    hdr.magic = GLOB_MAGIC
+    hdr.arena_sz = GLOB_ARENA_SZ
+    pathv := arena.byte_add(usize(16)).cast<*mut u8>()
+    mut str_off := usize(16).wrapping_add(GLOB_MAX_PATHS.wrapping_mul(usize(8)))
+    mut k: usize = usize(0)
+    while k < offs && k < GLOB_MAX_PATHS.wrapping_sub(usize(1)) {
+        pathv.add(k).write(ffi.null_mut<u8>())
+        k = k.wrapping_add(usize(1))
+    }
+
+    mut count: usize = usize(0)
+    mut fnm_flags: i32 = 0
+    if no_escape { fnm_flags = fnm_flags.bit_or(FNM_NOESCAPE) }
+    if period { fnm_flags = fnm_flags.bit_or(FNM_PERIOD) }
+
+    if !has_glob_meta(pattern, no_escape) {
+        mut st := ffi.zeroed<ty.DlibcStat>()
+        if os.os_stat(pattern, addr_of(&mut st)) == 0 || nocheck {
+            is_dir := os.os_stat(pattern, addr_of(&mut st)) == 0 && st.st_mode.bit_and(ty.S_IFMT) == ty.S_IFDIR
+            extra := if mark && is_dir && plen > usize(0) && pattern.byte_add(plen.wrapping_sub(usize(1))).read() != b'/' { usize(1) } else { usize(0) }
+            if str_off.wrapping_add(plen).wrapping_add(extra).wrapping_add(usize(1)) <= GLOB_ARENA_SZ {
+                dst := arena.byte_add(str_off)
+                local_memcpy(dst, pattern, plen)
+                if extra == usize(1) { dst.byte_add(plen).write(b'/') }
+                dst.byte_add(plen.wrapping_add(extra)).write(0)
+                pathv.add(offs).write(dst)
+                count = usize(1)
+            }
+        }
+    } else {
+        mut dir_buf: [u8; 512] = [0; 512]
+        mut pat_ptr := pattern
+        mut dir_prefix_len: usize = usize(0)
+        if last_slash >= isize(0) {
+            dir_prefix_len = last_slash.cast_unsigned().wrapping_add(usize(1))
+            if dir_prefix_len >= usize(512) {
+                _ := os.os_munmap(arena, GLOB_ARENA_SZ)
+                return GLOB_ABORTED
+            }
+            local_memcpy(addr_of_mut(dir_buf[0]), pattern, dir_prefix_len)
+            dir_buf[i32(dir_prefix_len)] = 0
+            pat_ptr = pattern.byte_add(dir_prefix_len)
+        } else {
+            dir_buf[0] = b'.'
+            dir_buf[1] = 0
+        }
+        dirp := os.os_open_dir(addr_of(&dir_buf[0]))
+        if !dirp.is_null() {
+            mut ent := ffi.zeroed<ty.DlibcDirent>()
+            while os.os_read_dir(dirp, addr_of(&mut ent)) == 1 {
+                name_p := addr_of(&ent.d_name[0])
+                if dlibc_fnmatch(pat_ptr, name_p, fnm_flags) == 0 {
+                    if offs.wrapping_add(count).wrapping_add(usize(1)) >= GLOB_MAX_PATHS {
+                        break
+                    }
+                    nlen := local_strlen(name_p)
+                    add_slash := mark && ent.d_type == ty.DT_DIR
+                    total := dir_prefix_len.wrapping_add(nlen).wrapping_add(if add_slash { usize(1) } else { usize(0) })
+                    if str_off.wrapping_add(total).wrapping_add(usize(1)) > GLOB_ARENA_SZ {
+                        break
+                    }
+                    dst := arena.byte_add(str_off)
+                    if dir_prefix_len > usize(0) {
+                        local_memcpy(dst, pattern, dir_prefix_len)
+                    }
+                    local_memcpy(dst.byte_add(dir_prefix_len), name_p, nlen)
+                    if add_slash {
+                        dst.byte_add(dir_prefix_len.wrapping_add(nlen)).write(b'/')
+                    }
+                    dst.byte_add(total).write(0)
+                    str_off = str_off.wrapping_add(total).wrapping_add(usize(1))
+                    pathv.add(offs.wrapping_add(count)).write(dst)
+                    count = count.wrapping_add(usize(1))
+                }
+            }
+            _ := os.os_close_dir(dirp)
+        }
+        if count == usize(0) && nocheck {
+            if str_off.wrapping_add(plen).wrapping_add(usize(1)) <= GLOB_ARENA_SZ {
+                dst := arena.byte_add(str_off)
+                local_memcpy(dst, pattern, plen.wrapping_add(usize(1)))
+                pathv.add(offs).write(dst)
+                count = usize(1)
+            }
+        }
+    }
+
+    if count == usize(0) {
+        _ := os.os_munmap(arena, GLOB_ARENA_SZ)
+        pglob.gl_pathc = usize(0)
+        pglob.gl_pathv = ptr(0).cast<*mut u8>().cast_mut()
+        return GLOB_NOMATCH
+    }
+    if !nosort && count > usize(1) {
+        // Simple insertion sort (clean, zero stack, fast for typical glob counts).
+        mut a: usize = usize(1)
+        while a < count {
+            key := pathv.add(offs.wrapping_add(a)).read()
+            mut b := a
+            while b > usize(0) && local_strcmp(pathv.add(offs.wrapping_add(b.wrapping_sub(usize(1)))).read().cast_const(), key.cast_const()) > 0 {
+                pathv.add(offs.wrapping_add(b)).write(pathv.add(offs.wrapping_add(b.wrapping_sub(usize(1)))).read())
+                b = b.wrapping_sub(usize(1))
+            }
+            pathv.add(offs.wrapping_add(b)).write(key)
+            a = a.wrapping_add(usize(1))
+        }
+    }
+    pathv.add(offs.wrapping_add(count)).write(ffi.null_mut<u8>())
+    pglob.gl_pathc = count
+    pglob.gl_pathv = pathv
+    0
+}
+
+pub unsafe fn dlibc_globfree(pglob: *mut DlibcGlobT) {
+    if pglob.is_null() || pglob.gl_pathv.is_null() {
+        return
+    }
+    base := ptr(pglob.gl_pathv.addr().wrapping_sub(usize(16))).cast<u8>().cast_mut()
+    hdr := base.cast<GlobHdr>()
+    if hdr.magic == GLOB_MAGIC {
+        sz := hdr.arena_sz
+        hdr.magic = u64(0)
+        _ := os.os_munmap(base, sz)
+    }
+    pglob.gl_pathc = usize(0)
+    pglob.gl_pathv = ptr(0).cast<*mut u8>().cast_mut()
+}

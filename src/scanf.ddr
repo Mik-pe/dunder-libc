@@ -1,0 +1,1146 @@
+capability unsafe
+
+// Complete C11 scanf engine driven by DlibcPeekFn/DlibcGetFn/DlibcUngetFn
+// and DlibcVaNextFn callbacks. Zero heap allocation, zero host scanf calls.
+
+import std.ffi as ffi
+import .types as ty
+import .errno as err
+import .stdio as stdio
+
+const EOF: i32 = -1
+const WIDTH_UNLIMITED: i32 = 2147483647
+
+// Length modifiers
+const LEN_NONE: i32 = 0
+const LEN_HH: i32 = 1
+const LEN_H: i32 = 2
+const LEN_L: i32 = 3
+const LEN_LL: i32 = 4
+const LEN_J: i32 = 5
+const LEN_Z: i32 = 6
+const LEN_T: i32 = 7
+const LEN_BIG_L: i32 = 8
+
+const U64_MAX: u64 = 0xffffffffffffffff
+const I64_MAX_U64: u64 = 0x7fffffffffffffff
+const I64_MIN_MAG: u64 = 0x8000000000000000
+
+const F64_INF_BITS: u64 = 0x7ff0000000000000
+const F64_QNAN_BITS: u64 = 0x7ff8000000000000
+const F64_SIGN_BIT: u64 = 0x8000000000000000
+
+const POW10_EXACT: [f64; 23] = [
+    1.0,
+    10.0,
+    100.0,
+    1000.0,
+    10000.0,
+    100000.0,
+    1000000.0,
+    10000000.0,
+    100000000.0,
+    1000000000.0,
+    10000000000.0,
+    100000000000.0,
+    1000000000000.0,
+    10000000000000.0,
+    100000000000000.0,
+    1000000000000000.0,
+    10000000000000000.0,
+    100000000000000000.0,
+    1000000000000000000.0,
+    10000000000000000000.0,
+    100000000000000000000.0,
+    1000000000000000000000.0,
+    10000000000000000000000.0,
+]
+
+// =============================================================================
+// Input context wrappers
+// =============================================================================
+
+struct ScanIn {
+    peek: ty.DlibcPeekFn,
+    get: ty.DlibcGetFn,
+    unget: ty.DlibcUngetFn,
+    ctx: *mut u8,
+    consumed: i64,
+}
+
+@repr(C)
+struct StrScanCtx {
+    s: *const u8,
+    pos: usize,
+    unget_buf: i32,
+    unget_has: i32,
+}
+
+unsafe fn scan_peek(si: &mut ScanIn) -> i32 {
+    si.peek(si.ctx)
+}
+
+unsafe fn scan_get(si: &mut ScanIn) -> i32 {
+    ch := si.get(si.ctx)
+    if ch >= 0 {
+        si.consumed = si.consumed + 1
+    }
+    ch
+}
+
+unsafe fn scan_unget(si: &mut ScanIn, ch: i32) {
+    if ch >= 0 {
+        si.consumed = si.consumed - 1
+        _ := si.unget(si.ctx, ch)
+    }
+}
+
+extern "C" fn str_peek(raw_ctx: *mut u8) -> i32 {
+    unsafe {
+        ctx := raw_ctx.cast<StrScanCtx>()
+        if ctx.unget_has != 0 {
+            return ctx.unget_buf
+        }
+        if ctx.s.is_null() {
+            return EOF
+        }
+        b := ctx.s.add(ctx.pos).read()
+        if b == 0 { EOF } else { i32(b) }
+    }
+}
+
+extern "C" fn str_get(raw_ctx: *mut u8) -> i32 {
+    unsafe {
+        ctx := raw_ctx.cast<StrScanCtx>()
+        if ctx.unget_has != 0 {
+            ctx.unget_has = 0
+            return ctx.unget_buf
+        }
+        if ctx.s.is_null() {
+            return EOF
+        }
+        b := ctx.s.add(ctx.pos).read()
+        if b == 0 {
+            return EOF
+        }
+        ctx.pos = ctx.pos.wrapping_add(usize(1))
+        i32(b)
+    }
+}
+
+extern "C" fn str_unget(raw_ctx: *mut u8, ch: i32) -> i32 {
+    unsafe {
+        if ch < 0 {
+            return EOF
+        }
+        ctx := raw_ctx.cast<StrScanCtx>()
+        if ctx.pos > usize(0) && ctx.unget_has == 0 && !ctx.s.is_null() {
+            if i32(ctx.s.add(ctx.pos.wrapping_sub(usize(1))).read()) == ch.bit_and(0xff) {
+                ctx.pos = ctx.pos.wrapping_sub(usize(1))
+                return ch.bit_and(0xff)
+            }
+        }
+        ctx.unget_buf = ch.bit_and(0xff)
+        ctx.unget_has = 1
+        ctx.unget_buf
+    }
+}
+
+extern "C" fn file_peek(raw_ctx: *mut u8) -> i32 {
+    unsafe {
+        fp := raw_ctx.cast<ty.DlibcFile>()
+        ch := stdio.dlibc_fgetc_unlocked(fp)
+        if ch != EOF {
+            _ := stdio.dlibc_ungetc_unlocked(ch, fp)
+        }
+        ch
+    }
+}
+
+extern "C" fn file_get(raw_ctx: *mut u8) -> i32 {
+    unsafe { stdio.dlibc_fgetc_unlocked(raw_ctx.cast<ty.DlibcFile>()) }
+}
+
+extern "C" fn file_unget(raw_ctx: *mut u8, ch: i32) -> i32 {
+    unsafe { stdio.dlibc_ungetc_unlocked(ch, raw_ctx.cast<ty.DlibcFile>()) }
+}
+
+// =============================================================================
+// Tiny character & varargs helpers
+// =============================================================================
+
+@no_alloc
+fn is_space(ch: i32) -> bool {
+    ch == 32 || ch == 9 || ch == 10 || ch == 11 || ch == 12 || ch == 13
+}
+
+@no_alloc
+fn to_lower_ascii(ch: i32) -> i32 {
+    if ch >= 65 && ch <= 90 { ch.wrapping_add(32) } else { ch }
+}
+
+@no_alloc
+fn digit_val(ch: i32) -> i32 {
+    if ch >= 48 && ch <= 57 {
+        return ch.wrapping_sub(48)
+    }
+    if ch >= 65 && ch <= 90 {
+        return ch.wrapping_sub(55)
+    }
+    if ch >= 97 && ch <= 122 {
+        return ch.wrapping_sub(87)
+    }
+    -1
+}
+
+@no_alloc
+fn bitmap_set(bm: &mut [u8; 32], idx: u8) {
+    byte_i := i32(idx.shr(3))
+    bit_i := idx.bit_and(7)
+    bm[byte_i] = bm[byte_i].bit_or(u8(1).shl(i32(bit_i)))
+}
+
+@no_alloc
+fn bitmap_get(bm: &[u8; 32], idx: u8) -> bool {
+    byte_i := i32(idx.shr(3))
+    bit_i := idx.bit_and(7)
+    bm[byte_i].bit_and(u8(1).shl(i32(bit_i))) != 0
+}
+
+unsafe fn va_next_ptr(next_arg: ty.DlibcVaNextFn, va_ctx: *mut u8) -> *mut u8 {
+    mut val := ty.DlibcVaVal { bits: u64(0), kind: u32(0), pad: u32(0) }
+    next_arg(va_ctx, ty.DLIBC_VA_PTR, addr_of(&mut val))
+    __ffi_from_addr(usize(val.bits))
+}
+
+unsafe fn skip_ws(si: &mut ScanIn) {
+    while true {
+        ch := scan_peek(si)
+        if ch == EOF || !is_space(ch) {
+            return
+        }
+        _ := scan_get(si)
+    }
+}
+
+unsafe fn store_signed(dst: *mut u8, len_mod: i32, val: i64) {
+    if dst.is_null() {
+        return
+    }
+    uv := val.cast_unsigned()
+    if len_mod == LEN_HH {
+        dst.write(u8(uv.bit_and(u64(0xff))))
+    } else if len_mod == LEN_H {
+        dst.cast<u16>().write(u16(uv.bit_and(u64(0xffff))))
+    } else if len_mod == LEN_L || len_mod == LEN_LL || len_mod == LEN_J {
+        dst.cast<i64>().write(val)
+    } else if len_mod == LEN_Z || len_mod == LEN_T {
+        dst.cast<usize>().write(usize(uv))
+    } else {
+        dst.cast<u32>().write(u32(uv.bit_and(u64(0xffffffff))))
+    }
+}
+
+unsafe fn store_unsigned(dst: *mut u8, len_mod: i32, val: u64) {
+    if dst.is_null() {
+        return
+    }
+    if len_mod == LEN_HH {
+        dst.write(u8(val.bit_and(u64(0xff))))
+    } else if len_mod == LEN_H {
+        dst.cast<u16>().write(u16(val.bit_and(u64(0xffff))))
+    } else if len_mod == LEN_L || len_mod == LEN_LL || len_mod == LEN_J {
+        dst.cast<u64>().write(val)
+    } else if len_mod == LEN_Z || len_mod == LEN_T {
+        dst.cast<usize>().write(usize(val))
+    } else {
+        dst.cast<u32>().write(u32(val.bit_and(u64(0xffffffff))))
+    }
+}
+
+// =============================================================================
+// Floating-point scanning helpers
+// =============================================================================
+
+@no_alloc
+fn f64_with_sign(bits: u64, neg: bool) -> f64 {
+    f64.from_u64_bits(if neg { bits.bit_or(F64_SIGN_BIT) } else { bits })
+}
+
+@no_alloc
+fn scale_pow10(mut v: f64, mut exp10: i32) -> f64 {
+    if v == 0.0 || exp10 == 0 {
+        return v
+    }
+    if exp10 > 350 {
+        return f64.from_u64_bits(F64_INF_BITS)
+    }
+    if exp10 < -350 {
+        return 0.0
+    }
+    if exp10 > 0 {
+        while exp10 >= 22 {
+            v = v * POW10_EXACT[22]
+            exp10 = exp10.wrapping_sub(22)
+        }
+        if exp10 > 0 {
+            v = v * POW10_EXACT[exp10]
+        }
+        return v
+    }
+    mut ne := 0 - exp10
+    while ne >= 22 {
+        v = v / POW10_EXACT[22]
+        ne = ne.wrapping_sub(22)
+    }
+    if ne > 0 {
+        v = v / POW10_EXACT[ne]
+    }
+    v
+}
+
+@no_alloc
+fn scale_pow2(mut v: f64, mut exp2: i32) -> f64 {
+    if v == 0.0 || exp2 == 0 {
+        return v
+    }
+    if exp2 > 2048 {
+        return f64.from_u64_bits(F64_INF_BITS)
+    }
+    if exp2 < -2048 {
+        return 0.0
+    }
+    two_64 := 18446744073709551616.0
+    if exp2 > 0 {
+        while exp2 >= 64 {
+            v = v * two_64
+            exp2 = exp2.wrapping_sub(64)
+        }
+        if exp2 > 0 {
+            v = v * f64(u64(1).shl(exp2))
+        }
+        return v
+    }
+    mut ne := 0 - exp2
+    while ne >= 64 {
+        v = v / two_64
+        ne = ne.wrapping_sub(64)
+    }
+    if ne > 0 {
+        v = v / f64(u64(1).shl(ne))
+    }
+    v
+}
+
+// Match case-insensitive keyword suffix within remaining field width.
+unsafe fn match_ci_tail(si: &mut ScanIn, rem: &mut i32, word: *const u8, wlen: usize) -> bool {
+    mut matched: [i32; 16] = [0; 16]
+    mut n: usize = 0
+    while n < wlen {
+        if * rem <= 0 {
+            mut j := n
+            while j > usize(0) {
+                j = j.wrapping_sub(usize(1))
+                scan_unget(si, matched[j])
+                * rem = rem.wrapping_add(1)
+            }
+            return false
+        }
+        ch := scan_get(si)
+        if ch == EOF {
+            mut j := n
+            while j > usize(0) {
+                j = j.wrapping_sub(usize(1))
+                scan_unget(si, matched[j])
+                * rem = rem.wrapping_add(1)
+            }
+            return false
+        }
+        if to_lower_ascii(ch) != i32(word.add(n).read()) {
+            scan_unget(si, ch)
+            mut j := n
+            while j > usize(0) {
+                j = j.wrapping_sub(usize(1))
+                scan_unget(si, matched[j])
+                * rem = rem.wrapping_add(1)
+            }
+            return false
+        }
+        matched[n] = ch
+        * rem = rem.wrapping_sub(1)
+        n = n.wrapping_add(usize(1))
+    }
+    true
+}
+
+// Parse floating-point literal from ScanIn within max_width.
+// Returns 1 on success (value written to *out), 0 on matching failure, -1 on EOF before any char.
+unsafe fn scan_float(si: &mut ScanIn, max_width: i32, out: *mut f64) -> i32 {
+    skip_ws(si)
+    mut rem := max_width
+    first := scan_peek(si)
+    if first == EOF {
+        return EOF
+    }
+    if rem <= 0 {
+        return 0
+    }
+
+    mut neg := false
+    if first == i32(b'+') || first == i32(b'-') {
+        neg = first == i32(b'-')
+        _ := scan_get(si)
+        rem = rem.wrapping_sub(1)
+    }
+
+    c0 := if rem > 0 { scan_peek(si) } else { EOF }
+    lc0 := to_lower_ascii(c0)
+
+    // Check inf / infinity.
+    if lc0 == i32(b'i') {
+        if match_ci_tail(si, &mut rem, c"inf".as_ptr().cast<u8>(), usize(3)) {
+            _ := match_ci_tail(si, &mut rem, c"inity".as_ptr().cast<u8>(), usize(5))
+            out.write(f64_with_sign(F64_INF_BITS, neg))
+            return 1
+        }
+        return 0
+    }
+
+    // Check nan / nan(...).
+    if lc0 == i32(b'n') {
+        if match_ci_tail(si, &mut rem, c"nan".as_ptr().cast<u8>(), usize(3)) {
+            if rem > 0 && scan_peek(si) == i32(b'(') {
+                // Consume optional n-char-sequence inside parentheses (best effort).
+                _ := scan_get(si)
+                rem = rem.wrapping_sub(1)
+                while rem > 0 {
+                    nc := scan_get(si)
+                    if nc == EOF {
+                        break
+                    }
+                    rem = rem.wrapping_sub(1)
+                    if nc == i32(b')') {
+                        break
+                    }
+                }
+            }
+            out.write(f64_with_sign(F64_QNAN_BITS, neg))
+            return 1
+        }
+        return 0
+    }
+
+    // Check hex float prefix 0x / 0X.
+    mut is_hex := false
+    mut saw_digit := false
+    if c0 == i32(b'0') {
+        _ := scan_get(si)
+        rem = rem.wrapping_sub(1)
+        saw_digit = true
+        if rem > 0 {
+            nx := scan_peek(si)
+            if nx == i32(b'x') || nx == i32(b'X') {
+                _ := scan_get(si)
+                rem = rem.wrapping_sub(1)
+                // Verify at least one hex digit or '.' followed by hex digit.
+                if rem > 0 {
+                    h0 := scan_peek(si)
+                    if (digit_val(h0) >= 0 && digit_val(h0) < 16) || h0 == i32(b'.') {
+                        is_hex = true
+                        saw_digit = false
+                    } else {
+                        scan_unget(si, nx)
+                        rem = rem.wrapping_add(1)
+                    }
+                } else {
+                    scan_unget(si, nx)
+                    rem = rem.wrapping_add(1)
+                }
+            }
+        }
+    }
+
+    if is_hex {
+        mut mant: f64 = 0.0
+        mut mant_u64: u64 = 0
+        mut sig_bits: i32 = 0
+        mut sticky := false
+        mut saw_dot := false
+        mut exp_adj: i32 = 0
+        while rem > 0 {
+            ch := scan_peek(si)
+            if ch == i32(b'.') && !saw_dot {
+                saw_dot = true
+                _ := scan_get(si)
+                rem = rem.wrapping_sub(1)
+                continue
+            }
+            dv := digit_val(ch)
+            if dv < 0 || dv >= 16 {
+                break
+            }
+            _ := scan_get(si)
+            rem = rem.wrapping_sub(1)
+            saw_digit = true
+            if sig_bits == 0 && dv == 0 {
+                if saw_dot {
+                    exp_adj = exp_adj.wrapping_sub(4)
+                }
+                continue
+            }
+            if sig_bits < 56 {
+                mant_u64 = mant_u64.shl(4).bit_or(u64(dv))
+                sig_bits = sig_bits.wrapping_add(4)
+                if saw_dot {
+                    exp_adj = exp_adj.wrapping_sub(4)
+                }
+            } else {
+                if dv != 0 {
+                    sticky = true
+                }
+                if !saw_dot {
+                    exp_adj = exp_adj.wrapping_add(4)
+                }
+            }
+        }
+        if !saw_digit {
+            return 0
+        }
+        if sticky {
+            mant_u64 = mant_u64.bit_or(u64(1))
+        }
+        mant = f64(mant_u64)
+
+        mut exp2 := exp_adj
+        if rem > 0 {
+            ep := scan_peek(si)
+            if ep == i32(b'p') || ep == i32(b'P') {
+                _ := scan_get(si)
+                rem = rem.wrapping_sub(1)
+                mut eneg := false
+                if rem > 0 {
+                    es := scan_peek(si)
+                    if es == i32(b'+') || es == i32(b'-') {
+                        eneg = es == i32(b'-')
+                        _ := scan_get(si)
+                        rem = rem.wrapping_sub(1)
+                    }
+                }
+                mut ev: i32 = 0
+                mut edig := false
+                while rem > 0 {
+                    ec := scan_peek(si)
+                    if ec < 48 || ec > 57 {
+                        break
+                    }
+                    _ := scan_get(si)
+                    rem = rem.wrapping_sub(1)
+                    edig = true
+                    if ev < 100000 {
+                        ev = ev.wrapping_mul(10).wrapping_add(ec.wrapping_sub(48))
+                    }
+                }
+                if edig {
+                    exp2 = if eneg { exp2.wrapping_sub(ev) } else { exp2.wrapping_add(ev) }
+                }
+            }
+        }
+        mut val := scale_pow2(mant, exp2)
+        if neg {
+            val = f64.from_u64_bits(val.to_u64_bits().bit_or(F64_SIGN_BIT))
+        }
+        out.write(val)
+        return 1
+    }
+
+    // Decimal float: collect significant digits into u64 accumulator (up to 18 digits)
+    // and track exact decimal exponent; handle leading '0' already consumed above.
+    mut mant_u64: u64 = 0
+    mut sig_digits: i32 = 0
+    mut saw_dot := false
+    mut exp10: i32 = 0
+    mut extra_digit: i32 = 0
+    mut sticky := false
+
+    while rem > 0 {
+        ch := scan_peek(si)
+        if ch == i32(b'.') && !saw_dot {
+            saw_dot = true
+            _ := scan_get(si)
+            rem = rem.wrapping_sub(1)
+            continue
+        }
+        if ch < 48 || ch > 57 {
+            break
+        }
+        _ := scan_get(si)
+        rem = rem.wrapping_sub(1)
+        saw_digit = true
+        d := ch.wrapping_sub(48)
+        if sig_digits == 0 && d == 0 {
+            if saw_dot {
+                exp10 = exp10.wrapping_sub(1)
+            }
+            continue
+        }
+        if sig_digits < 18 {
+            mant_u64 = mant_u64.wrapping_mul(u64(10)).wrapping_add(u64(d))
+            sig_digits = sig_digits.wrapping_add(1)
+            if saw_dot {
+                exp10 = exp10.wrapping_sub(1)
+            }
+        } else {
+            if sig_digits == 18 {
+                extra_digit = d
+                sig_digits = sig_digits.wrapping_add(1)
+            } else if d != 0 {
+                sticky = true
+            }
+            if !saw_dot {
+                exp10 = exp10.wrapping_add(1)
+            }
+        }
+    }
+    if !saw_digit {
+        return 0
+    }
+
+    // Round 18-digit decimal significand using extra_digit / sticky if truncated.
+    if extra_digit > 5 || (extra_digit == 5 && (sticky || mant_u64.bit_and(u64(1)) != u64(0))) {
+        mant_u64 = mant_u64.wrapping_add(u64(1))
+    }
+
+    // Optional decimal exponent (e|E)[+-]digits.
+    if rem > 0 {
+        ep := scan_peek(si)
+        if ep == i32(b'e') || ep == i32(b'E') {
+            _ := scan_get(si)
+            rem = rem.wrapping_sub(1)
+            mut eneg := false
+            mut has_esign := false
+            mut es_ch: i32 = 0
+            if rem > 0 {
+                es := scan_peek(si)
+                if es == i32(b'+') || es == i32(b'-') {
+                    has_esign = true
+                    es_ch = es
+                    eneg = es == i32(b'-')
+                    _ := scan_get(si)
+                    rem = rem.wrapping_sub(1)
+                }
+            }
+            mut ev: i32 = 0
+            mut edig := false
+            while rem > 0 {
+                ec := scan_peek(si)
+                if ec < 48 || ec > 57 {
+                    break
+                }
+                _ := scan_get(si)
+                rem = rem.wrapping_sub(1)
+                edig = true
+                if ev < 100000 {
+                    ev = ev.wrapping_mul(10).wrapping_add(ec.wrapping_sub(48))
+                }
+            }
+            if edig {
+                exp10 = if eneg { exp10.wrapping_sub(ev) } else { exp10.wrapping_add(ev) }
+            } else {
+                // Roll back sign and 'e'/'E' if no exponent digits appeared.
+                if has_esign {
+                    scan_unget(si, es_ch)
+                    rem = rem.wrapping_add(1)
+                }
+                scan_unget(si, ep)
+                rem = rem.wrapping_add(1)
+            }
+        }
+    }
+
+    mut val := if mant_u64 == u64(0) {
+        0.0
+    } else if exp10 >= 0 && exp10 <= 22 && mant_u64 <= u64(9007199254740991) {
+        // Exact IEEE-754 fast path (Clinger's theorem).
+        f64(mant_u64) * POW10_EXACT[exp10]
+    } else if exp10 < 0 && exp10 >= -22 && mant_u64 <= u64(9007199254740991) {
+        f64(mant_u64) / POW10_EXACT[0 - exp10]
+    } else {
+        scale_pow10(f64(mant_u64), exp10)
+    }
+    if neg {
+        val = f64.from_u64_bits(val.to_u64_bits().bit_or(F64_SIGN_BIT))
+    }
+    out.write(val)
+    1
+}
+
+// Parse integer from ScanIn with base (0, 8, 10, 16).
+// Returns 1 on success (value + neg written), 0 on matching failure, -1 on EOF before any char.
+unsafe fn scan_int(
+    si: &mut ScanIn,
+    max_width: i32,
+    mut base: i32,
+    is_signed: bool,
+    out_val: *mut u64,
+    out_neg: *mut bool,
+) -> i32 {
+    skip_ws(si)
+    mut rem := max_width
+    first := scan_peek(si)
+    if first == EOF {
+        return EOF
+    }
+    if rem <= 0 {
+        return 0
+    }
+
+    mut neg := false
+    if first == i32(b'+') || first == i32(b'-') {
+        neg = first == i32(b'-')
+        _ := scan_get(si)
+        rem = rem.wrapping_sub(1)
+    }
+
+    mut saw_digit := false
+    if rem > 0 && scan_peek(si) == i32(b'0') {
+        _ := scan_get(si)
+        rem = rem.wrapping_sub(1)
+        saw_digit = true
+        if base == 0 || base == 16 {
+            if rem > 0 {
+                nx := scan_peek(si)
+                if nx == i32(b'x') || nx == i32(b'X') {
+                    _ := scan_get(si)
+                    rem = rem.wrapping_sub(1)
+                    if rem > 0 && digit_val(scan_peek(si)) >= 0 && digit_val(scan_peek(si)) < 16 {
+                        base = 16
+                        saw_digit = false
+                    } else {
+                        // "0" alone is valid; push back 'x' / 'X'.
+                        scan_unget(si, nx)
+                        rem = rem.wrapping_add(1)
+                        out_val.write(u64(0))
+                        out_neg.write(neg)
+                        return 1
+                    }
+                } else if base == 0 {
+                    base = 8
+                }
+            } else if base == 0 {
+                base = 8
+            }
+        }
+    } else if base == 0 {
+        base = 10
+    }
+
+    mut acc: u64 = 0
+    mut overflow := false
+    ubase := u64(base)
+    limit := if is_signed {
+        if neg { I64_MIN_MAG } else { I64_MAX_U64 }
+    } else {
+        U64_MAX
+    }
+    cutoff := limit / ubase
+    cutlim := limit % ubase
+
+    while rem > 0 {
+        ch := scan_peek(si)
+        dv := digit_val(ch)
+        if dv < 0 || dv >= base {
+            break
+        }
+        _ := scan_get(si)
+        rem = rem.wrapping_sub(1)
+        saw_digit = true
+        ud := u64(dv)
+        if overflow || acc > cutoff || (acc == cutoff && ud > cutlim) {
+            overflow = true
+            acc = limit
+        } else {
+            acc = acc.wrapping_mul(ubase).wrapping_add(ud)
+        }
+    }
+
+    if !saw_digit {
+        return 0
+    }
+    out_val.write(acc)
+    out_neg.write(neg)
+    1
+}
+
+// =============================================================================
+// Public scanf engine and wrappers
+// =============================================================================
+
+@export("dlibc_scan_va")
+pub extern "C" fn dlibc_scan_va(
+    peek: ty.DlibcPeekFn,
+    get: ty.DlibcGetFn,
+    unget: ty.DlibcUngetFn,
+    io_ctx: *mut u8,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        if fmt.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return EOF
+        }
+        mut si := ScanIn { peek: peek, get: get, unget: unget, ctx: io_ctx, consumed: 0 }
+        mut p := fmt
+        mut assigned: i32 = 0
+
+        while true {
+            fc := i32(p.read())
+            if fc == 0 {
+                break
+            }
+
+            // Whitespace directive skips any amount of input whitespace.
+            if is_space(fc) {
+                while is_space(i32(p.read())) {
+                    p = p.add(usize(1))
+                }
+                skip_ws(&mut si)
+                continue
+            }
+
+            // Literal character match.
+            if fc != i32(b'%') {
+                p = p.add(usize(1))
+                ch := scan_get(&mut si)
+                if ch == EOF {
+                    return if assigned == 0 { EOF } else { assigned }
+                }
+                if ch != fc {
+                    scan_unget(&mut si, ch)
+                    return assigned
+                }
+                continue
+            }
+
+            // Advance past '%'.
+            p = p.add(usize(1))
+            if p.read() == 0 {
+                break
+            }
+
+            // Assignment suppression '*'.
+            mut suppress := false
+            if p.read() == b'*' {
+                suppress = true
+                p = p.add(usize(1))
+            }
+
+            // Maximum field width.
+            mut max_width: i32 = 0
+            mut has_width := false
+            while p.read() >= b'0' && p.read() <= b'9' {
+                has_width = true
+                d := i32(p.read() - b'0')
+                if max_width < 200000000 {
+                    max_width = max_width.wrapping_mul(10).wrapping_add(d)
+                }
+                p = p.add(usize(1))
+            }
+            eff_width := if has_width { max_width } else { WIDTH_UNLIMITED }
+
+            // Length modifier.
+            mut len_mod: i32 = LEN_NONE
+            lc := p.read()
+            if lc == b'h' {
+                p = p.add(usize(1))
+                if p.read() == b'h' {
+                    len_mod = LEN_HH
+                    p = p.add(usize(1))
+                } else {
+                    len_mod = LEN_H
+                }
+            } else if lc == b'l' {
+                p = p.add(usize(1))
+                if p.read() == b'l' {
+                    len_mod = LEN_LL
+                    p = p.add(usize(1))
+                } else {
+                    len_mod = LEN_L
+                }
+            } else if lc == b'j' {
+                len_mod = LEN_J
+                p = p.add(usize(1))
+            } else if lc == b'z' {
+                len_mod = LEN_Z
+                p = p.add(usize(1))
+            } else if lc == b't' {
+                len_mod = LEN_T
+                p = p.add(usize(1))
+            } else if lc == b'L' {
+                len_mod = LEN_BIG_L
+                p = p.add(usize(1))
+            }
+
+            spec := p.read()
+            if spec == 0 {
+                break
+            }
+            p = p.add(usize(1))
+
+            if spec == b'%' {
+                skip_ws(&mut si)
+                ch := scan_get(&mut si)
+                if ch == EOF {
+                    return if assigned == 0 { EOF } else { assigned }
+                }
+                if ch != i32(b'%') {
+                    scan_unget(&mut si, ch)
+                    return assigned
+                }
+                continue
+            }
+
+            if spec == b'n' {
+                if !suppress {
+                    dst := va_next_ptr(next_arg, va_ctx)
+                    store_signed(dst, len_mod, si.consumed)
+                }
+                continue
+            }
+
+            if spec == b'c' {
+                count := if has_width { max_width } else { 1 }
+                dst := if suppress { ffi.null_mut<u8>() } else { va_next_ptr(next_arg, va_ctx) }
+                mut i: i32 = 0
+                while i < count {
+                    ch := scan_get(&mut si)
+                    if ch == EOF {
+                        return if assigned == 0 && i == 0 { EOF } else { assigned }
+                    }
+                    if !suppress && !dst.is_null() {
+                        dst.add(usize(i)).write(u8(ch))
+                    }
+                    i = i.wrapping_add(1)
+                }
+                if !suppress {
+                    assigned = assigned.wrapping_add(1)
+                }
+                continue
+            }
+
+            if spec == b's' {
+                skip_ws(&mut si)
+                if scan_peek(&mut si) == EOF {
+                    return if assigned == 0 { EOF } else { assigned }
+                }
+                dst := if suppress { ffi.null_mut<u8>() } else { va_next_ptr(next_arg, va_ctx) }
+                mut i: i32 = 0
+                while i < eff_width {
+                    ch := scan_peek(&mut si)
+                    if ch == EOF || is_space(ch) {
+                        break
+                    }
+                    _ := scan_get(&mut si)
+                    if !suppress && !dst.is_null() {
+                        dst.add(usize(i)).write(u8(ch))
+                    }
+                    i = i.wrapping_add(1)
+                }
+                if i == 0 {
+                    return if assigned == 0 && scan_peek(&mut si) == EOF { EOF } else { assigned }
+                }
+                if !suppress && !dst.is_null() {
+                    dst.add(usize(i)).write(0)
+                }
+                if !suppress {
+                    assigned = assigned.wrapping_add(1)
+                }
+                continue
+            }
+
+            if spec == b'[' {
+                mut invert := false
+                if p.read() == b'^' {
+                    invert = true
+                    p = p.add(usize(1))
+                }
+                mut bm: [u8; 32] = [0; 32]
+                mut first_in_set := true
+                while p.read() != 0 {
+                    sc := p.read()
+                    if sc == b']' && !first_in_set {
+                        p = p.add(usize(1))
+                        break
+                    }
+                    first_in_set = false
+                    if p.add(usize(1)).read() == b'-' && p.add(usize(2)).read() != 0 && p.add(usize(2)).read() != b']' {
+                        lo := sc
+                        hi := p.add(usize(2)).read()
+                        p = p.add(usize(3))
+                        if lo <= hi {
+                            mut c := i32(lo)
+                            while c <= i32(hi) {
+                                bitmap_set(&mut bm, u8(c))
+                                c = c.wrapping_add(1)
+                            }
+                        }
+                    } else {
+                        bitmap_set(&mut bm, sc)
+                        p = p.add(usize(1))
+                    }
+                }
+                if scan_peek(&mut si) == EOF {
+                    return if assigned == 0 { EOF } else { assigned }
+                }
+                dst := if suppress { ffi.null_mut<u8>() } else { va_next_ptr(next_arg, va_ctx) }
+                mut i: i32 = 0
+                while i < eff_width {
+                    ch := scan_peek(&mut si)
+                    if ch == EOF {
+                        break
+                    }
+                    in_bm := bitmap_get(&bm, u8(ch))
+                    ok := if invert { !in_bm } else { in_bm }
+                    if !ok {
+                        break
+                    }
+                    _ := scan_get(&mut si)
+                    if !suppress && !dst.is_null() {
+                        dst.add(usize(i)).write(u8(ch))
+                    }
+                    i = i.wrapping_add(1)
+                }
+                if i == 0 {
+                    return assigned
+                }
+                if !suppress && !dst.is_null() {
+                    dst.add(usize(i)).write(0)
+                }
+                if !suppress {
+                    assigned = assigned.wrapping_add(1)
+                }
+                continue
+            }
+
+            if spec == b'd' || spec == b'i' || spec == b'u' || spec == b'o' || spec == b'x' || spec == b'X' || spec == b'p' {
+                is_signed := spec == b'd' || spec == b'i'
+                base := if spec == b'd' || spec == b'u' {
+                    10
+                } else if spec == b'o' {
+                    8
+                } else if spec == b'i' {
+                    0
+                } else {
+                    16
+                }
+                mut val: u64 = 0
+                mut neg := false
+                rc := scan_int(&mut si, eff_width, base, is_signed, addr_of(&mut val), addr_of(&mut neg))
+                if rc == EOF {
+                    return if assigned == 0 { EOF } else { assigned }
+                }
+                if rc == 0 {
+                    return assigned
+                }
+                if !suppress {
+                    dst := va_next_ptr(next_arg, va_ctx)
+                    if spec == b'p' {
+                        pv := if neg { u64(0).wrapping_sub(val) } else { val }
+                        if !dst.is_null() {
+                            dst.cast<usize>().write(usize(pv))
+                        }
+                    } else if is_signed {
+                        sv := if neg {
+                            if val == I64_MIN_MAG {
+                                -9223372036854775808
+                            } else {
+                                0 - val.cast_signed()
+                            }
+                        } else {
+                            val.cast_signed()
+                        }
+                        store_signed(dst, len_mod, sv)
+                    } else {
+                        uv := if neg { u64(0).wrapping_sub(val) } else { val }
+                        store_unsigned(dst, len_mod, uv)
+                    }
+                    assigned = assigned.wrapping_add(1)
+                }
+                continue
+            }
+
+            if spec == b'f' || spec == b'F' || spec == b'e' || spec == b'E' || spec == b'g' || spec == b'G' || spec == b'a' || spec == b'A' {
+                mut fv: f64 = 0.0
+                rc := scan_float(&mut si, eff_width, addr_of(&mut fv))
+                if rc == EOF {
+                    return if assigned == 0 { EOF } else { assigned }
+                }
+                if rc == 0 {
+                    return assigned
+                }
+                if !suppress {
+                    dst := va_next_ptr(next_arg, va_ctx)
+                    if !dst.is_null() {
+                        if len_mod == LEN_L || len_mod == LEN_LL || len_mod == LEN_BIG_L {
+                            dst.cast<f64>().write(fv)
+                        } else {
+                            dst.cast<f32>().write(f32(fv))
+                        }
+                    }
+                    assigned = assigned.wrapping_add(1)
+                }
+                continue
+            }
+
+            // Unknown specifier: abort matching cleanly.
+            return assigned
+        }
+        assigned
+    }
+}
+
+@export("dlibc_vsscanf_va")
+pub extern "C" fn dlibc_vsscanf_va(
+    s: *const u8,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        if s.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return EOF
+        }
+        mut ctx := StrScanCtx { s: s, pos: usize(0), unget_buf: 0, unget_has: 0 }
+        dlibc_scan_va(str_peek, str_get, str_unget, addr_of_mut(ctx).cast<u8>(), fmt, next_arg, va_ctx)
+    }
+}
+
+@export("dlibc_vfscanf_va")
+pub extern "C" fn dlibc_vfscanf_va(
+    stream: *mut ty.DlibcFile,
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    unsafe {
+        if stream.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return EOF
+        }
+        stdio.dlibc_flockfile(stream)
+        ret := dlibc_scan_va(file_peek, file_get, file_unget, stream.cast<u8>(), fmt, next_arg, va_ctx)
+        stdio.dlibc_funlockfile(stream)
+        ret
+    }
+}
+
+@export("dlibc_vscanf_va")
+pub extern "C" fn dlibc_vscanf_va(
+    fmt: *const u8,
+    next_arg: ty.DlibcVaNextFn,
+    va_ctx: *mut u8,
+) -> i32 {
+    dlibc_vfscanf_va(stdio.dlibc_stdin(), fmt, next_arg, va_ctx)
+}

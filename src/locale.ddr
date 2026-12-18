@@ -1,0 +1,85 @@
+capability unsafe
+
+import std.ffi as ffi
+import .types as ty
+
+// Minimal C/POSIX <locale.h> implementation (pure @no_alloc, zero heap alloc).
+
+pub const LC_ALL: i32 = 0
+pub const LC_COLLATE: i32 = 1
+pub const LC_CTYPE: i32 = 2
+pub const LC_MONETARY: i32 = 3
+pub const LC_NUMERIC: i32 = 4
+pub const LC_TIME: i32 = 5
+pub const LC_MESSAGES: i32 = 6
+
+static mut C_LCONV: ty.Lconv = ffi.zeroed<ty.Lconv>()
+
+@no_alloc
+unsafe fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    mut i: usize = 0
+    while true {
+        ca := a.byte_add(i).read()
+        cb := b.byte_add(i).read()
+        if ca != cb {
+            return false
+        }
+        if ca == 0 {
+            return true
+        }
+        i = i.wrapping_add(1)
+    }
+    false
+}
+
+@no_alloc
+pub unsafe fn dlibc_setlocale(category: i32, locale: *const u8) -> *mut u8 {
+    if category < LC_ALL || category > LC_MESSAGES {
+        return ffi.null_mut<u8>()
+    }
+    c_name := c"C".as_ptr().cast<u8>().cast_mut()
+    if locale.is_null() {
+        return c_name
+    }
+    if locale.read() == 0 ||
+        cstr_eq(locale, c"C".as_ptr().cast<u8>()) ||
+        cstr_eq(locale, c"POSIX".as_ptr().cast<u8>()) {
+        return c_name
+    }
+    if cstr_eq(locale, c"C.UTF-8".as_ptr().cast<u8>()) {
+        return c"C.UTF-8".as_ptr().cast<u8>().cast_mut()
+    }
+    ffi.null_mut<u8>()
+}
+
+@no_alloc
+pub unsafe fn dlibc_localeconv() -> *mut ty.Lconv {
+    dot := c".".as_ptr().cast<u8>().cast_mut()
+    empty := c"".as_ptr().cast<u8>().cast_mut()
+    lp := addr_of_mut(C_LCONV)
+    lp.decimal_point = dot
+    lp.thousands_sep = empty
+    lp.grouping = empty
+    lp.int_curr_symbol = empty
+    lp.currency_symbol = empty
+    lp.mon_decimal_point = empty
+    lp.mon_thousands_sep = empty
+    lp.mon_grouping = empty
+    lp.positive_sign = empty
+    lp.negative_sign = empty
+    lp.int_frac_digits = 127
+    lp.frac_digits = 127
+    lp.p_cs_precedes = 127
+    lp.p_sep_by_space = 127
+    lp.n_cs_precedes = 127
+    lp.n_sep_by_space = 127
+    lp.p_sign_posn = 127
+    lp.n_sign_posn = 127
+    lp.int_p_cs_precedes = 127
+    lp.int_p_sep_by_space = 127
+    lp.int_n_cs_precedes = 127
+    lp.int_n_sep_by_space = 127
+    lp.int_p_sign_posn = 127
+    lp.int_n_sign_posn = 127
+    lp
+}

@@ -1,0 +1,3470 @@
+capability unsafe
+
+// Pure Dunder IEEE-754 libm implementation for dunder-libc.
+// Zero host libm imports, zero std.math imports, zero heap allocation.
+
+// FP classification constants matching platform <math.h>.
+@cfg(os = "macos")
+const DLIBC_FP_NAN: i32 = 1
+@cfg(os = "macos")
+const DLIBC_FP_INFINITE: i32 = 2
+@cfg(os = "macos")
+const DLIBC_FP_ZERO: i32 = 3
+@cfg(os = "macos")
+const DLIBC_FP_NORMAL: i32 = 4
+@cfg(os = "macos")
+const DLIBC_FP_SUBNORMAL: i32 = 5
+
+@cfg(not(os = "macos"))
+const DLIBC_FP_NAN: i32 = 0
+@cfg(not(os = "macos"))
+const DLIBC_FP_INFINITE: i32 = 1
+@cfg(not(os = "macos"))
+const DLIBC_FP_ZERO: i32 = 2
+@cfg(not(os = "macos"))
+const DLIBC_FP_SUBNORMAL: i32 = 3
+@cfg(not(os = "macos"))
+const DLIBC_FP_NORMAL: i32 = 4
+
+const FP_ILOGB0_VAL: i32 = -2147483648
+const FP_ILOGBNAN_VAL: i32 = -2147483648
+const INT_MAX_VAL: i32 = 2147483647
+const INT_MIN_VAL: i32 = -2147483648
+const I64_MAX_VAL: i64 = 9223372036854775807
+const I64_MIN_VAL: i64 = -9223372036854775808
+
+// Bit masks for binary64 and binary32.
+const F64_SIGN: u64 = 0x8000_0000_0000_0000
+const F64_EXP: u64 = 0x7ff0_0000_0000_0000
+const F64_MANT: u64 = 0x000f_ffff_ffff_ffff
+const F64_ABS: u64 = 0x7fff_ffff_ffff_ffff
+const F64_INF: u64 = 0x7ff0_0000_0000_0000
+const F64_QNAN: u64 = 0x7ff8_0000_0000_0000
+const F64_QUIET_BIT: u64 = 0x0008_0000_0000_0000
+const F64_IMPLICIT: u64 = 0x0010_0000_0000_0000
+
+const F32_SIGN: u32 = 0x8000_0000
+const F32_EXP: u32 = 0x7f80_0000
+const F32_MANT: u32 = 0x007f_ffff
+const F32_ABS: u32 = 0x7fff_ffff
+const F32_INF: u32 = 0x7f80_0000
+const F32_QNAN: u32 = 0x7fc0_0000
+const F32_QUIET_BIT: u32 = 0x0040_0000
+const F32_IMPLICIT: u32 = 0x0080_0000
+
+// Mathematical constants (binary64 exact decimal spellings).
+const PI: f64 = 3.14159265358979323846
+const PIO2: f64 = 1.57079632679489661923
+const PIO2_HI: f64 = 1.57079632679489655800
+const PIO2_LO: f64 = 6.12323399573676603587e-17
+const PIO4: f64 = 0.78539816339744830962
+const SQRT2: f64 = 1.41421356237309504880
+const SQRT_HALF: f64 = 0.70710678118654752440
+const SQRT_PI: f64 = 1.77245385090551602730
+const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390
+const LOG_SQRT_2PI: f64 = 0.91893853320467274178
+const LN2_HI: f64 = 0.69314718036912381649
+const LN2_LO: f64 = 1.90821492927058770002e-10
+const INV_LN2: f64 = 1.44269504088896338700
+const IVLN2_HI: f64 = 1.44269504088896338700
+const IVLN2_LO: f64 = 2.03552737409310326318e-17
+const INV_LN10: f64 = 0.43429448190325182765
+const IVLN10_HI: f64 = 0.43429448188425599395
+const IVLN10_LO: f64 = 1.89958337029608806980e-11
+const LOG10_2HI: f64 = 0.30102999566398114251
+const LOG10_2LO: f64 = 5.27049218499993524367e-17
+const LN2_EXACT: f64 = 0.69314718055994530942
+const LN10_EXACT: f64 = 2.30258509299404568402
+const TWO_POW_54: f64 = 18014398509481984.0
+const TWO_POW_M54: f64 = 5.55111512312578270212e-17
+const TWO_POW_25: f32 = 33554432.0
+const TWO_POW_M25: f32 = 2.98023223876953125e-8
+const HUGE_F64: f64 = 1.0e300
+const TINY_F64: f64 = 1.0e-300
+
+// Cody-Waite pi/2 split (3 x 33-bit chunks + tail, exact fdlibm values).
+const INVPIO2: f64 = 0.63661977236758138243
+const PIO2_1: f64 = 1.57079632673412561417
+const PIO2_1T: f64 = 6.07710050650619224932e-11
+const PIO2_2: f64 = 6.07710050630396597660e-11
+const PIO2_2T: f64 = 2.02226624879595063154e-21
+const PIO2_3: f64 = 2.02226624871116645580e-21
+const PIO2_3T: f64 = 8.47842766036889956997e-32
+
+// Payne-Hanek 2/pi table: 48 x 24-bit chunks = 1152 bits (fdlibm two_over_pi).
+const TWO_OVER_PI: [u32; 48] = [
+    0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62,
+    0x95993C, 0x439041, 0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A,
+    0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129,
+    0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C, 0x7026B4, 0x5F7E41,
+    0x3991D6, 0x398353, 0x39F49C, 0x845F8B, 0xBDF928, 0x3B1FF8,
+    0x97FFDE, 0x05980F, 0xEF2F11, 0x8B5A0A, 0x6D1F6D, 0x367ECF,
+    0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5,
+    0xF17B3D, 0x0739F7, 0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08,
+]
+
+// Exact integer factorials 0! .. 22! (exact in IEEE-754 f64).
+const FACT_TBL: [f64; 23] = [
+    1.0,
+    1.0,
+    2.0,
+    6.0,
+    24.0,
+    120.0,
+    720.0,
+    5040.0,
+    40320.0,
+    362880.0,
+    3628800.0,
+    39916800.0,
+    479001600.0,
+    6227020800.0,
+    87178291200.0,
+    1307674368000.0,
+    20922789888000.0,
+    355687428096000.0,
+    6402373705728000.0,
+    121645100408832000.0,
+    2432902008176640000.0,
+    51090942171709440000.0,
+    1124000727777607680000.0,
+]
+
+// Internal small helpers.
+@no_alloc
+fn f64_inf(neg: bool) -> f64 {
+    if neg {
+        f64.from_u64_bits(F64_SIGN.bit_or(F64_INF))
+    } else {
+        f64.from_u64_bits(F64_INF)
+    }
+}
+
+@no_alloc
+fn f64_qnan() -> f64 {
+    f64.from_u64_bits(F64_QNAN)
+}
+
+@no_alloc
+fn f32_inf(neg: bool) -> f32 {
+    if neg {
+        f32.from_u32_bits(F32_SIGN.bit_or(F32_INF))
+    } else {
+        f32.from_u32_bits(F32_INF)
+    }
+}
+
+@no_alloc
+fn f32_qnan() -> f32 {
+    f32.from_u32_bits(F32_QNAN)
+}
+
+@no_alloc
+fn clz64(mut x: u64) -> i32 {
+    if x == 0 {
+        return 64
+    }
+    mut n: i32 = 0
+    if x.bit_and(0xffff_ffff_0000_0000) == 0 {
+        n = n.wrapping_add(32)
+        x = x.shl(32)
+    }
+    if x.bit_and(0xffff_0000_0000_0000) == 0 {
+        n = n.wrapping_add(16)
+        x = x.shl(16)
+    }
+    if x.bit_and(0xff00_0000_0000_0000) == 0 {
+        n = n.wrapping_add(8)
+        x = x.shl(8)
+    }
+    if x.bit_and(0xf000_0000_0000_0000) == 0 {
+        n = n.wrapping_add(4)
+        x = x.shl(4)
+    }
+    if x.bit_and(0xc000_0000_0000_0000) == 0 {
+        n = n.wrapping_add(2)
+        x = x.shl(2)
+    }
+    if x.bit_and(0x8000_0000_0000_0000) == 0 {
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+@no_alloc
+fn clz32(mut x: u32) -> i32 {
+    if x == 0 {
+        return 32
+    }
+    mut n: i32 = 0
+    if x.bit_and(0xffff_0000) == 0 {
+        n = n.wrapping_add(16)
+        x = x.shl(16)
+    }
+    if x.bit_and(0xff00_0000) == 0 {
+        n = n.wrapping_add(8)
+        x = x.shl(8)
+    }
+    if x.bit_and(0xf000_0000) == 0 {
+        n = n.wrapping_add(4)
+        x = x.shl(4)
+    }
+    if x.bit_and(0xc000_0000) == 0 {
+        n = n.wrapping_add(2)
+        x = x.shl(2)
+    }
+    if x.bit_and(0x8000_0000) == 0 {
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+// =========================================================================
+// 1. Classification & sign
+// =========================================================================
+
+@no_alloc
+@export("dlibc_fpclassify")
+pub extern "C" fn dlibc_fpclassify(x: f64) -> i32 {
+    bits := x.to_u64_bits()
+    exp := bits.bit_and(F64_EXP).shr(52)
+    mant := bits.bit_and(F64_MANT)
+    if exp == 0 {
+        if mant == 0 {
+            return DLIBC_FP_ZERO
+        }
+        return DLIBC_FP_SUBNORMAL
+    }
+    if exp == 0x7ff {
+        if mant == 0 {
+            return DLIBC_FP_INFINITE
+        }
+        return DLIBC_FP_NAN
+    }
+    DLIBC_FP_NORMAL
+}
+
+@no_alloc
+@export("dlibc_fpclassifyf")
+pub extern "C" fn dlibc_fpclassifyf(x: f32) -> i32 {
+    bits := x.to_u32_bits()
+    exp := bits.bit_and(F32_EXP).shr(23)
+    mant := bits.bit_and(F32_MANT)
+    if exp == 0 {
+        if mant == 0 {
+            return DLIBC_FP_ZERO
+        }
+        return DLIBC_FP_SUBNORMAL
+    }
+    if exp == 0xff {
+        if mant == 0 {
+            return DLIBC_FP_INFINITE
+        }
+        return DLIBC_FP_NAN
+    }
+    DLIBC_FP_NORMAL
+}
+
+@no_alloc
+@export("dlibc_isfinite")
+pub extern "C" fn dlibc_isfinite(x: f64) -> i32 {
+    if x.to_u64_bits().bit_and(F64_EXP) != F64_EXP { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isfinitef")
+pub extern "C" fn dlibc_isfinitef(x: f32) -> i32 {
+    if x.to_u32_bits().bit_and(F32_EXP) != F32_EXP { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isinf")
+pub extern "C" fn dlibc_isinf(x: f64) -> i32 {
+    if x.to_u64_bits().bit_and(F64_ABS) == F64_INF { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isinff")
+pub extern "C" fn dlibc_isinff(x: f32) -> i32 {
+    if x.to_u32_bits().bit_and(F32_ABS) == F32_INF { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isnan")
+pub extern "C" fn dlibc_isnan(x: f64) -> i32 {
+    if x.to_u64_bits().bit_and(F64_ABS) > F64_INF { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isnanf")
+pub extern "C" fn dlibc_isnanf(x: f32) -> i32 {
+    if x.to_u32_bits().bit_and(F32_ABS) > F32_INF { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isnormal")
+pub extern "C" fn dlibc_isnormal(x: f64) -> i32 {
+    exp := x.to_u64_bits().bit_and(F64_EXP)
+    if exp != 0 && exp != F64_EXP { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_isnormalf")
+pub extern "C" fn dlibc_isnormalf(x: f32) -> i32 {
+    exp := x.to_u32_bits().bit_and(F32_EXP)
+    if exp != 0 && exp != F32_EXP { 1 } else { 0 }
+}
+
+@no_alloc
+@export("dlibc_signbit")
+pub extern "C" fn dlibc_signbit(x: f64) -> i32 {
+    i32(x.to_u64_bits().shr(63))
+}
+
+@no_alloc
+@export("dlibc_signbitf")
+pub extern "C" fn dlibc_signbitf(x: f32) -> i32 {
+    i32(x.to_u32_bits().shr(31))
+}
+
+@no_alloc
+fn parse_nan_payload(tagp: *const u8) -> u64 {
+    if tagp.addr() == 0 {
+        return 0
+    }
+    unsafe {
+        mut p := tagp
+        b0 := * p
+        if b0 == 0 {
+            return 0
+        }
+        mut base: u64 = 10
+        if b0 == b'0' {
+            b1 := * p.add(1)
+            if b1 == b'x' || b1 == b'X' {
+                base = 16
+                p = p.add(2)
+            } else {
+                base = 8
+                p = p.add(1)
+            }
+        }
+        mut val: u64 = 0
+        mut saw_digit := false
+        while true {
+            c := * p
+            if c == 0 {
+                break
+            }
+            mut d: u64 = 255
+            if c >= b'0' && c <= b'9' {
+                d = u64(c - b'0')
+            } else if base == 16 && c >= b'a' && c <= b'f' {
+                d = u64(c - b'a' + 10)
+            } else if base == 16 && c >= b'A' && c <= b'F' {
+                d = u64(c - b'A' + 10)
+            }
+            if d >= base {
+                return 0
+            }
+            saw_digit = true
+            val = val.wrapping_mul(base).wrapping_add(d)
+            p = p.add(1)
+        }
+        if !saw_digit {
+            return 0
+        }
+        val
+    }
+}
+
+@no_alloc
+@export("dlibc_nan")
+pub extern "C" fn dlibc_nan(tagp: *const u8) -> f64 {
+    payload := parse_nan_payload(tagp).bit_and(0x0007_ffff_ffff_ffff)
+    f64.from_u64_bits(F64_QNAN.bit_or(payload))
+}
+
+@no_alloc
+@export("dlibc_nanf")
+pub extern "C" fn dlibc_nanf(tagp: *const u8) -> f32 {
+    payload := u32(parse_nan_payload(tagp).bit_and(0x003f_ffff))
+    f32.from_u32_bits(F32_QNAN.bit_or(payload))
+}
+
+// =========================================================================
+// 2. Basic & rounding
+// =========================================================================
+
+@no_alloc
+@export("dlibc_fabs")
+pub extern "C" fn dlibc_fabs(x: f64) -> f64 {
+    f64.from_u64_bits(x.to_u64_bits().bit_and(F64_ABS))
+}
+
+@no_alloc
+@export("dlibc_fabsf")
+pub extern "C" fn dlibc_fabsf(x: f32) -> f32 {
+    f32.from_u32_bits(x.to_u32_bits().bit_and(F32_ABS))
+}
+
+@no_alloc
+@export("dlibc_copysign")
+pub extern "C" fn dlibc_copysign(x: f64, y: f64) -> f64 {
+    ux := x.to_u64_bits().bit_and(F64_ABS)
+    uy := y.to_u64_bits().bit_and(F64_SIGN)
+    f64.from_u64_bits(ux.bit_or(uy))
+}
+
+@no_alloc
+@export("dlibc_copysignf")
+pub extern "C" fn dlibc_copysignf(x: f32, y: f32) -> f32 {
+    ux := x.to_u32_bits().bit_and(F32_ABS)
+    uy := y.to_u32_bits().bit_and(F32_SIGN)
+    f32.from_u32_bits(ux.bit_or(uy))
+}
+
+@no_alloc
+@export("dlibc_fmod")
+pub extern "C" fn dlibc_fmod(x: f64, y: f64) -> f64 {
+    mut uxi := x.to_u64_bits()
+    mut uyi := y.to_u64_bits()
+    sx := uxi.shr(63)
+    mut ex := i32(uxi.shr(52).bit_and(0x7ff))
+    mut ey := i32(uyi.shr(52).bit_and(0x7ff))
+    if uyi.shl(1) == 0 || dlibc_isnan(y) != 0 || ex == 0x7ff {
+        return (x * y) / (x * y)
+    }
+    if uxi.shl(1) <= uyi.shl(1) {
+        if uxi.shl(1) == uyi.shl(1) {
+            return 0.0 * x
+        }
+        return x
+    }
+    // Normalize x and y significands.
+    mut ux: u64 = uxi
+    mut uy: u64 = uyi
+    if ex == 0 {
+        mut i := clz64(ux.shl(12))
+        ex = ex.wrapping_sub(i)
+        ux = ux.shl(i.wrapping_add(1))
+    } else {
+        ux = ux.bit_and(F64_MANT).bit_or(F64_IMPLICIT)
+    }
+    if ey == 0 {
+        mut i := clz64(uy.shl(12))
+        ey = ey.wrapping_sub(i)
+        uy = uy.shl(i.wrapping_add(1))
+    } else {
+        uy = uy.bit_and(F64_MANT).bit_or(F64_IMPLICIT)
+    }
+    // Exact integer division loop: ux = ux % uy.
+    while ex > ey {
+        d := ux.wrapping_sub(uy)
+        if d.shr(63) == 0 {
+            if d == 0 {
+                return 0.0 * x
+            }
+            ux = d
+        }
+        ux = ux.shl(1)
+        ex = ex.wrapping_sub(1)
+    }
+    d := ux.wrapping_sub(uy)
+    if d.shr(63) == 0 {
+        if d == 0 {
+            return 0.0 * x
+        }
+        ux = d
+    }
+    while ux.shr(52) == 0 {
+        ux = ux.shl(1)
+        ex = ex.wrapping_sub(1)
+    }
+    mut res: u64 = 0
+    if ex > 0 {
+        res = ux.bit_and(F64_MANT).bit_or(u64(ex).shl(52))
+    } else {
+        shift := 1 - ex
+        if shift < 64 {
+            res = ux.shr(shift)
+        } else {
+            res = 0
+        }
+    }
+    f64.from_u64_bits(res.bit_or(sx.shl(63)))
+}
+
+@no_alloc
+@export("dlibc_fmodf")
+pub extern "C" fn dlibc_fmodf(x: f32, y: f32) -> f32 {
+    uxi := x.to_u32_bits()
+    uyi := y.to_u32_bits()
+    sx := uxi.shr(31)
+    mut ex := i32(uxi.shr(23).bit_and(0xff))
+    mut ey := i32(uyi.shr(23).bit_and(0xff))
+    if uyi.shl(1) == 0 || dlibc_isnanf(y) != 0 || ex == 0xff {
+        return (x * y) / (x * y)
+    }
+    if uxi.shl(1) <= uyi.shl(1) {
+        if uxi.shl(1) == uyi.shl(1) {
+            return f32(0.0) * x
+        }
+        return x
+    }
+    mut ux: u32 = uxi
+    mut uy: u32 = uyi
+    if ex == 0 {
+        i := clz32(ux.shl(9))
+        ex = ex.wrapping_sub(i)
+        ux = ux.shl(i.wrapping_add(1))
+    } else {
+        ux = ux.bit_and(F32_MANT).bit_or(F32_IMPLICIT)
+    }
+    if ey == 0 {
+        i := clz32(uy.shl(9))
+        ey = ey.wrapping_sub(i)
+        uy = uy.shl(i.wrapping_add(1))
+    } else {
+        uy = uy.bit_and(F32_MANT).bit_or(F32_IMPLICIT)
+    }
+    while ex > ey {
+        d := ux.wrapping_sub(uy)
+        if d.shr(31) == 0 {
+            if d == 0 {
+                return f32(0.0) * x
+            }
+            ux = d
+        }
+        ux = ux.shl(1)
+        ex = ex.wrapping_sub(1)
+    }
+    d := ux.wrapping_sub(uy)
+    if d.shr(31) == 0 {
+        if d == 0 {
+            return f32(0.0) * x
+        }
+        ux = d
+    }
+    while ux.shr(23) == 0 {
+        ux = ux.shl(1)
+        ex = ex.wrapping_sub(1)
+    }
+    mut res: u32 = 0
+    if ex > 0 {
+        res = ux.bit_and(F32_MANT).bit_or(u32(ex).shl(23))
+    } else {
+        shift := 1 - ex
+        if shift < 32 {
+            res = ux.shr(shift)
+        } else {
+            res = 0
+        }
+    }
+    f32.from_u32_bits(res.bit_or(sx.shl(31)))
+}
+
+@no_alloc
+@export("dlibc_remquo")
+pub extern "C" fn dlibc_remquo(x: f64, y: f64, quo: *mut i32) -> f64 {
+    uxi := x.to_u64_bits()
+    uyi := y.to_u64_bits()
+    sx := uxi.shr(63)
+    sy := uyi.shr(63)
+    qneg := sx.bit_xor(sy) != 0
+    mut ex := i32(uxi.shr(52).bit_and(0x7ff))
+    mut ey := i32(uyi.shr(52).bit_and(0x7ff))
+    if uyi.shl(1) == 0 || dlibc_isnan(y) != 0 || ex == 0x7ff {
+        if quo.addr() != 0 {
+            unsafe { * quo = 0 }
+        }
+        return (x * y) / (x * y)
+    }
+    // Check |x| < |y| case separately for rounding.
+    mut q: u32 = 0
+    mut r: f64 = 0.0
+    if uxi.shl(1) <= uyi.shl(1) {
+        if uxi.shl(1) == uyi.shl(1) {
+            if quo.addr() != 0 {
+                unsafe { * quo = if qneg { -1 } else { 1 } }
+            }
+            return 0.0 * x
+        }
+        r = dlibc_fabs(x)
+    } else {
+        mut ux: u64 = uxi
+        mut uy: u64 = uyi
+        if ex == 0 {
+            i := clz64(ux.shl(12))
+            ex = ex.wrapping_sub(i)
+            ux = ux.shl(i.wrapping_add(1))
+        } else {
+            ux = ux.bit_and(F64_MANT).bit_or(F64_IMPLICIT)
+        }
+        if ey == 0 {
+            i := clz64(uy.shl(12))
+            ey = ey.wrapping_sub(i)
+            uy = uy.shl(i.wrapping_add(1))
+        } else {
+            uy = uy.bit_and(F64_MANT).bit_or(F64_IMPLICIT)
+        }
+        while ex > ey {
+            d := ux.wrapping_sub(uy)
+            if d.shr(63) == 0 {
+                ux = d
+                q = q.wrapping_add(1)
+            }
+            ux = ux.shl(1)
+            q = q.shl(1)
+            ex = ex.wrapping_sub(1)
+        }
+        d := ux.wrapping_sub(uy)
+        if d.shr(63) == 0 {
+            ux = d
+            q = q.wrapping_add(1)
+        }
+        if ux == 0 {
+            if quo.addr() != 0 {
+                sq := i32(q.bit_and(0x7f))
+                unsafe { * quo = if qneg { 0.wrapping_sub(sq) } else { sq } }
+            }
+            return 0.0 * x
+        }
+        while ux.shr(52) == 0 {
+            ux = ux.shl(1)
+            ex = ex.wrapping_sub(1)
+        }
+        mut rb: u64 = 0
+        if ex > 0 {
+            rb = ux.bit_and(F64_MANT).bit_or(u64(ex).shl(52))
+        } else {
+            shift := 1 - ex
+            if shift < 64 {
+                rb = ux.shr(shift)
+            }
+        }
+        r = f64.from_u64_bits(rb)
+    }
+    ay := dlibc_fabs(y)
+    if ey >= 2 {
+        half_y := 0.5 * ay
+        if r > half_y || (r == half_y && q.bit_and(1) != 0) {
+            r = r - ay
+            q = q.wrapping_add(1)
+        }
+    } else {
+        if r + r > ay || (r + r == ay && q.bit_and(1) != 0) {
+            r = r - ay
+            q = q.wrapping_add(1)
+        }
+    }
+    if sx != 0 {
+        r = -r
+    }
+    if quo.addr() != 0 {
+        sq := i32(q.bit_and(0x7f))
+        unsafe { * quo = if qneg { 0.wrapping_sub(sq) } else { sq } }
+    }
+    r
+}
+
+@no_alloc
+@export("dlibc_remquof")
+pub extern "C" fn dlibc_remquof(x: f32, y: f32, quo: *mut i32) -> f32 {
+    mut q: i32 = 0
+    r := unsafe { dlibc_remquo(f64(x), f64(y), addr_of(&mut q)) }
+    if quo.addr() != 0 {
+        unsafe { * quo = q }
+    }
+    f32(r)
+}
+
+@no_alloc
+@export("dlibc_remainder")
+pub extern "C" fn dlibc_remainder(x: f64, y: f64) -> f64 {
+    mut q: i32 = 0
+    unsafe { dlibc_remquo(x, y, addr_of(&mut q)) }
+}
+
+@no_alloc
+@export("dlibc_remainderf")
+pub extern "C" fn dlibc_remainderf(x: f32, y: f32) -> f32 {
+    mut q: i32 = 0
+    f32(unsafe { dlibc_remquo(f64(x), f64(y), addr_of(&mut q)) })
+}
+
+@no_alloc
+@export("dlibc_trunc")
+pub extern "C" fn dlibc_trunc(x: f64) -> f64 { x.trunc() }
+
+@no_alloc
+@export("dlibc_truncf")
+pub extern "C" fn dlibc_truncf(x: f32) -> f32 { x.trunc() }
+
+@no_alloc
+@export("dlibc_floor")
+pub extern "C" fn dlibc_floor(x: f64) -> f64 { x.floor() }
+
+@no_alloc
+@export("dlibc_floorf")
+pub extern "C" fn dlibc_floorf(x: f32) -> f32 { x.floor() }
+
+@no_alloc
+@export("dlibc_ceil")
+pub extern "C" fn dlibc_ceil(x: f64) -> f64 { x.ceil() }
+
+@no_alloc
+@export("dlibc_ceilf")
+pub extern "C" fn dlibc_ceilf(x: f32) -> f32 { x.ceil() }
+
+@no_alloc
+@export("dlibc_round")
+pub extern "C" fn dlibc_round(x: f64) -> f64 { x.round() }
+
+@no_alloc
+@export("dlibc_roundf")
+pub extern "C" fn dlibc_roundf(x: f32) -> f32 { x.round() }
+
+@no_alloc
+@export("dlibc_rint")
+pub extern "C" fn dlibc_rint(x: f64) -> f64 { x.round_ties_even() }
+
+@no_alloc
+@export("dlibc_rintf")
+pub extern "C" fn dlibc_rintf(x: f32) -> f32 { x.round_ties_even() }
+
+@no_alloc
+@export("dlibc_nearbyint")
+pub extern "C" fn dlibc_nearbyint(x: f64) -> f64 { x.round_ties_even() }
+
+@no_alloc
+@export("dlibc_nearbyintf")
+pub extern "C" fn dlibc_nearbyintf(x: f32) -> f32 { x.round_ties_even() }
+
+@no_alloc
+fn f64_to_i64_clamped(r: f64) -> i64 {
+    if dlibc_isnan(r) != 0 || r >= 9223372036854775808.0 {
+        return I64_MAX_VAL
+    }
+    if r <= -9223372036854775808.0 {
+        return I64_MIN_VAL
+    }
+    i64(r)
+}
+
+@no_alloc
+@export("dlibc_lrint")
+pub extern "C" fn dlibc_lrint(x: f64) -> i64 { f64_to_i64_clamped(x.round_ties_even()) }
+
+@no_alloc
+@export("dlibc_lrintf")
+pub extern "C" fn dlibc_lrintf(x: f32) -> i64 { f64_to_i64_clamped(f64(x).round_ties_even()) }
+
+@no_alloc
+@export("dlibc_llrint")
+pub extern "C" fn dlibc_llrint(x: f64) -> i64 { f64_to_i64_clamped(x.round_ties_even()) }
+
+@no_alloc
+@export("dlibc_llrintf")
+pub extern "C" fn dlibc_llrintf(x: f32) -> i64 { f64_to_i64_clamped(f64(x).round_ties_even()) }
+
+@no_alloc
+@export("dlibc_lround")
+pub extern "C" fn dlibc_lround(x: f64) -> i64 { f64_to_i64_clamped(x.round()) }
+
+@no_alloc
+@export("dlibc_lroundf")
+pub extern "C" fn dlibc_lroundf(x: f32) -> i64 { f64_to_i64_clamped(f64(x).round()) }
+
+@no_alloc
+@export("dlibc_llround")
+pub extern "C" fn dlibc_llround(x: f64) -> i64 { f64_to_i64_clamped(x.round()) }
+
+@no_alloc
+@export("dlibc_llroundf")
+pub extern "C" fn dlibc_llroundf(x: f32) -> i64 { f64_to_i64_clamped(f64(x).round()) }
+
+@no_alloc
+@export("dlibc_fmax")
+pub extern "C" fn dlibc_fmax(x: f64, y: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return y }
+    if dlibc_isnan(y) != 0 { return x }
+    if x == y {
+        if dlibc_signbit(x) != 0 { return y }
+        return x
+    }
+    if x > y { x } else { y }
+}
+
+@no_alloc
+@export("dlibc_fmaxf")
+pub extern "C" fn dlibc_fmaxf(x: f32, y: f32) -> f32 {
+    if dlibc_isnanf(x) != 0 { return y }
+    if dlibc_isnanf(y) != 0 { return x }
+    if x == y {
+        if dlibc_signbitf(x) != 0 { return y }
+        return x
+    }
+    if x > y { x } else { y }
+}
+
+@no_alloc
+@export("dlibc_fmin")
+pub extern "C" fn dlibc_fmin(x: f64, y: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return y }
+    if dlibc_isnan(y) != 0 { return x }
+    if x == y {
+        if dlibc_signbit(x) != 0 { return x }
+        return y
+    }
+    if x < y { x } else { y }
+}
+
+@no_alloc
+@export("dlibc_fminf")
+pub extern "C" fn dlibc_fminf(x: f32, y: f32) -> f32 {
+    if dlibc_isnanf(x) != 0 { return y }
+    if dlibc_isnanf(y) != 0 { return x }
+    if x == y {
+        if dlibc_signbitf(x) != 0 { return x }
+        return y
+    }
+    if x < y { x } else { y }
+}
+
+@no_alloc
+@export("dlibc_fdim")
+pub extern "C" fn dlibc_fdim(x: f64, y: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if dlibc_isnan(y) != 0 { return y }
+    if x > y { x - y } else { 0.0 }
+}
+
+@no_alloc
+@export("dlibc_fdimf")
+pub extern "C" fn dlibc_fdimf(x: f32, y: f32) -> f32 {
+    if dlibc_isnanf(x) != 0 { return x }
+    if dlibc_isnanf(y) != 0 { return y }
+    if x > y { x - y } else { f32(0.0) }
+}
+
+// Software exact IEEE-754 round-to-nearest-even FMA (x*y + z).
+// Zero double rounding, zero host libm dependency.
+struct U128 {
+    hi: u64,
+    lo: u64,
+}
+
+@no_alloc
+fn mul64_wide(a: u64, b: u64) -> U128 {
+    a0 := a.bit_and(0xffff_ffff)
+    a1 := a.shr(32)
+    b0 := b.bit_and(0xffff_ffff)
+    b1 := b.shr(32)
+    p0 := a0.wrapping_mul(b0)
+    p1 := a0.wrapping_mul(b1)
+    p2 := a1.wrapping_mul(b0)
+    p3 := a1.wrapping_mul(b1)
+    mid := p0.shr(32).wrapping_add(p1.bit_and(0xffff_ffff)).wrapping_add(p2.bit_and(0xffff_ffff))
+    lo := p0.bit_and(0xffff_ffff).bit_or(mid.shl(32))
+    hi := p3.wrapping_add(p1.shr(32)).wrapping_add(p2.shr(32)).wrapping_add(mid.shr(32))
+    U128 { hi, lo }
+}
+
+@no_alloc
+fn shr128_sticky(hi: u64, lo: u64, shift: i32, mut sticky: u64) -> (u64, u64, u64) {
+    if shift <= 0 {
+        return (hi, lo, sticky)
+    }
+    if shift >= 128 {
+        if hi != 0 || lo != 0 {
+            sticky = 1
+        }
+        return (0, 0, sticky)
+    }
+    if shift >= 64 {
+        s := shift.wrapping_sub(64)
+        if lo != 0 {
+            sticky = 1
+        }
+        if s > 0 && hi.shl(64 - s) != 0 {
+            sticky = 1
+        }
+        return (0, hi.shr(s), sticky)
+    }
+    if lo.shl(64 - shift) != 0 {
+        sticky = 1
+    }
+    nhi := hi.shr(shift)
+    nlo := lo.shr(shift).bit_or(hi.shl(64 - shift))
+    (nhi, nlo, sticky)
+}
+
+@no_alloc
+fn unpack_f64_norm(bits: u64) -> (bool, i32, u64) {
+    neg := bits.shr(63) != 0
+    mut exp := i32(bits.shr(52).bit_and(0x7ff))
+    mut mant := bits.bit_and(F64_MANT)
+    if exp == 0 {
+        lz := clz64(mant)
+        sh := lz.wrapping_sub(11)
+        mant = mant.shl(sh)
+        exp = 1 - 1023 - sh
+    } else {
+        mant = mant.bit_or(F64_IMPLICIT)
+        exp = exp.wrapping_sub(1023)
+    }
+    (neg, exp, mant)
+}
+
+@no_alloc
+@export("dlibc_fma")
+pub extern "C" fn dlibc_fma(x: f64, y: f64, z: f64) -> f64 {
+    ux := x.to_u64_bits()
+    uy := y.to_u64_bits()
+    uz := z.to_u64_bits()
+    ax := ux.bit_and(F64_ABS)
+    ay := uy.bit_and(F64_ABS)
+    az := uz.bit_and(F64_ABS)
+    if ax > F64_INF || ay > F64_INF || az > F64_INF {
+        return f64_qnan()
+    }
+    if ax == F64_INF || ay == F64_INF {
+        if ax == 0 || ay == 0 {
+            return f64_qnan()
+        }
+        p_sign := ux.bit_xor(uy).bit_and(F64_SIGN)
+        if az == F64_INF && (uz.bit_and(F64_SIGN) != p_sign) {
+            return f64_qnan()
+        }
+        return f64.from_u64_bits(p_sign.bit_or(F64_INF))
+    }
+    if az == F64_INF {
+        return z
+    }
+    if ax == 0 || ay == 0 {
+        if az == 0 {
+            return (x * y) + z
+        }
+        return z
+    }
+    if az == 0 {
+        return x * y
+    }
+
+    (sx, ex, mx) := unpack_f64_norm(ux)
+    (sy, ey, my) := unpack_f64_norm(uy)
+    (sz, mut ez, mz) := unpack_f64_norm(uz)
+    sp := sx != sy
+    // 53x53 -> 106-bit product; bit 105 or 104 is MSB.
+    prod := mul64_wide(mx, my)
+    mut p_hi := prod.hi
+    mut p_lo := prod.lo
+    mut ep := ex.wrapping_add(ey)
+    // Shift left so MSB is at bit 125 (hi bit 61).
+    // Currently MSB is at bit 105 (hi bit 41) if hi bit 41 set, else bit 104 (hi bit 40).
+    if p_hi.bit_and(u64(1).shl(41)) != 0 {
+        p_hi = p_hi.shl(20).bit_or(p_lo.shr(44))
+        p_lo = p_lo.shl(20)
+        ep = ep.wrapping_add(1)
+    } else {
+        p_hi = p_hi.shl(21).bit_or(p_lo.shr(43))
+        p_lo = p_lo.shl(21)
+    }
+    // Place z MSB (bit 52) at hi bit 61 (shift left by 9).
+    mut z_hi := mz.shl(9)
+    mut z_lo: u64 = 0
+
+    // Order operands: (a_sign, a_exp, a_hi, a_lo) >= (b_sign, b_exp, b_hi, b_lo).
+    mut a_neg := sp
+    mut a_exp := ep
+    mut a_hi := p_hi
+    mut a_lo := p_lo
+    mut b_neg := sz
+    mut b_exp := ez
+    mut b_hi := z_hi
+    mut b_lo := z_lo
+    swap := (b_exp > a_exp) || (b_exp == a_exp && (b_hi > a_hi || (b_hi == a_hi && b_lo > a_lo)))
+    if swap {
+        a_neg = sz
+        a_exp = ez
+        a_hi = z_hi
+        a_lo = z_lo
+        b_neg = sp
+        b_exp = ep
+        b_hi = p_hi
+        b_lo = p_lo
+    }
+
+    (sb_hi, sb_lo, mut sticky) := shr128_sticky(b_hi, b_lo, a_exp.wrapping_sub(b_exp), 0)
+    mut r_hi: u64 = 0
+    mut r_lo: u64 = 0
+    if a_neg == b_neg {
+        r_lo = a_lo.wrapping_add(sb_lo)
+        carry: u64 = if r_lo < a_lo { 1 } else { 0 }
+        r_hi = a_hi.wrapping_add(sb_hi).wrapping_add(carry)
+    } else {
+        // Subtract (sb_hi, sb_lo) + eps (where eps > 0 if sticky != 0) from (a_hi, a_lo).
+        mut borrow: u64 = if sticky != 0 { 1 } else { 0 }
+        t_lo := a_lo.wrapping_sub(sb_lo)
+        b1: u64 = if a_lo < sb_lo { 1 } else { 0 }
+        r_lo = t_lo.wrapping_sub(borrow)
+        b2: u64 = if t_lo < borrow { 1 } else { 0 }
+        r_hi = a_hi.wrapping_sub(sb_hi).wrapping_sub(b1.wrapping_add(b2))
+    }
+
+    if r_hi == 0 && r_lo == 0 && sticky == 0 {
+        return 0.0
+    }
+
+    mut r_exp := a_exp
+    // Handle carry out into hi bit 62.
+    if r_hi.bit_and(u64(1).shl(62)) != 0 {
+        if r_lo.bit_and(1) != 0 {
+            sticky = 1
+        }
+        r_lo = r_lo.shr(1).bit_or(r_hi.shl(63))
+        r_hi = r_hi.shr(1)
+        r_exp = r_exp.wrapping_add(1)
+    } else {
+        // Normalize left so MSB is at hi bit 61.
+        if r_hi == 0 {
+            lz := clz64(r_lo)
+            // Move MSB to hi bit 61 (shift left by 64 + lz - 2).
+            sh := lz.wrapping_sub(2)
+            if sh >= 0 {
+                r_hi = r_lo.shl(sh)
+                r_lo = 0
+            } else {
+                r_hi = r_lo.shr(0 - sh)
+                r_lo = r_lo.shl(64 + sh)
+            }
+            r_exp = r_exp.wrapping_sub(lz.wrapping_add(62))
+        } else {
+            lz := clz64(r_hi)
+            sh := lz.wrapping_sub(2)
+            if sh > 0 {
+                r_hi = r_hi.shl(sh).bit_or(r_lo.shr(64 - sh))
+                r_lo = r_lo.shl(sh)
+                r_exp = r_exp.wrapping_sub(sh)
+            }
+        }
+    }
+
+    sign_bit: u64 = if a_neg { F64_SIGN } else { 0 }
+    // Handle subnormal / underflow before rounding.
+    if r_exp < -1022 {
+        sub_shift := (-1022).wrapping_sub(r_exp)
+        (uh, ul, us) := shr128_sticky(r_hi, r_lo, sub_shift, sticky)
+        r_hi = uh
+        r_lo = ul
+        sticky = us
+        r_exp = -1022
+    }
+
+    // Round 53-bit significand at hi bits 61..9; round bit = hi bit 8.
+    mut mant := r_hi.shr(9)
+    round_bit := r_hi.shr(8).bit_and(1)
+    rem_bits := r_hi.bit_and(0xff).bit_or(r_lo).bit_or(sticky)
+    if round_bit != 0 && (rem_bits != 0 || mant.bit_and(1) != 0) {
+        mant = mant.wrapping_add(1)
+        if mant.bit_and(u64(1).shl(53)) != 0 {
+            mant = mant.shr(1)
+            r_exp = r_exp.wrapping_add(1)
+        }
+    }
+
+    if mant == 0 {
+        return f64.from_u64_bits(sign_bit)
+    }
+    if r_exp > 1023 {
+        return f64.from_u64_bits(sign_bit.bit_or(F64_INF))
+    }
+    if r_exp == -1022 && mant.bit_and(F64_IMPLICIT) == 0 {
+        return f64.from_u64_bits(sign_bit.bit_or(mant))
+    }
+    biased := u64(r_exp.wrapping_add(1023))
+    f64.from_u64_bits(sign_bit.bit_or(biased.shl(52)).bit_or(mant.bit_and(F64_MANT)))
+}
+
+// Exact IEEE-754 RNE fmaf via exact f64 product + round-to-odd addition.
+@no_alloc
+@export("dlibc_fmaf")
+pub extern "C" fn dlibc_fmaf(x: f32, y: f32, z: f32) -> f32 {
+    dx := f64(x)
+    dy := f64(y)
+    dz := f64(z)
+    xy := dx * dy // exact in f64 (24 + 24 = 48 <= 53 bits)
+    r := xy + dz
+    if dlibc_isfinite(r) == 0 || dlibc_isfinite(xy) == 0 || dlibc_isfinite(dz) == 0 {
+        return f32(r)
+    }
+    if r == 0.0 {
+        return f32(r)
+    }
+    // Exact TwoSum error term e = (xy + dz) - r.
+    v := r - xy
+    e := (xy - (r - v)) + (dz - v)
+    if e == 0.0 {
+        return f32(r)
+    }
+    mut ur := r.to_u64_bits()
+    // Only exact half-way f32 boundary in f64 can double-round: low 29 bits == 0x10000000.
+    if ur.bit_and(0x1fff_ffff) == 0x1000_0000 {
+        same_sign := (r > 0.0 && e > 0.0) || (r < 0.0 && e < 0.0)
+        if same_sign {
+            ur = ur.wrapping_add(1)
+        } else {
+            ur = ur.wrapping_sub(1)
+        }
+        return f32(f64.from_u64_bits(ur))
+    }
+    f32(r)
+}
+
+@no_alloc
+@export("dlibc_sqrt")
+pub extern "C" fn dlibc_sqrt(x: f64) -> f64 { x.sqrt() }
+
+@no_alloc
+@export("dlibc_sqrtf")
+pub extern "C" fn dlibc_sqrtf(x: f32) -> f32 { x.sqrt() }
+
+// Sun fdlibm cbrt (Kahan magic initial guess + 2 Halley-style/Newton steps).
+@no_alloc
+@export("dlibc_cbrt")
+pub extern "C" fn dlibc_cbrt(x: f64) -> f64 {
+    mut ui := x.to_u64_bits()
+    sign := ui.bit_and(F64_SIGN)
+    mut ax := ui.bit_and(F64_ABS)
+    if ax == 0 || ax >= F64_INF {
+        return x
+    }
+    mut hx := u32(ax.shr(32))
+    mut t: f64 = 0.0
+    if hx < 0x0010_0000 {
+        // Subnormal: scale by 2^54.
+        t = TWO_POW_54 * f64.from_u64_bits(ax)
+        hi := u32(t.to_u64_bits().shr(32))
+        hx = (hi / 3).wrapping_add(0x2a9f_7893 - 0x0120_0000)
+    } else {
+        hx = (hx / 3).wrapping_add(0x2a9f_7893)
+    }
+    mut y := f64.from_u64_bits(u64(hx).shl(32))
+    abs_x := f64.from_u64_bits(ax)
+    // Two rational Halley iterations -> < 1 ulp (cubic convergence: ~5 -> ~15 -> ~45+ bits, +1 Newton -> 53 bits).
+    mut r := y * y * y
+    y = y * ((r + 2.0 * abs_x) / (2.0 * r + abs_x))
+    r = y * y * y
+    y = y * ((r + 2.0 * abs_x) / (2.0 * r + abs_x))
+    r = y * y * y
+    y = y * ((r + 2.0 * abs_x) / (2.0 * r + abs_x))
+    // One final high-precision Newton step using split.
+    mut s := y * y
+    y = (2.0 * y + abs_x / s) / 3.0
+    f64.from_u64_bits(y.to_u64_bits().bit_or(sign))
+}
+
+@no_alloc
+@export("dlibc_cbrtf")
+pub extern "C" fn dlibc_cbrtf(x: f32) -> f32 { f32(dlibc_cbrt(f64(x))) }
+
+// Overflow/underflow-safe high-accuracy hypot.
+@no_alloc
+@export("dlibc_hypot")
+pub extern "C" fn dlibc_hypot(x: f64, y: f64) -> f64 {
+    mut a := dlibc_fabs(x)
+    mut b := dlibc_fabs(y)
+    // IEEE-754: hypot(±inf, NaN) == +inf.
+    if dlibc_isinf(a) != 0 || dlibc_isinf(b) != 0 {
+        return f64_inf(false)
+    }
+    if dlibc_isnan(a) != 0 || dlibc_isnan(b) != 0 {
+        return a + b
+    }
+    if b > a {
+        tmp := a
+        a = b
+        b = tmp
+    }
+    if a == 0.0 || b == 0.0 {
+        return a
+    }
+    if a - b == a {
+        return a
+    }
+    // Scale exponent to avoid overflow/underflow in a*a + b*b.
+    mut k: i32 = 0
+    if a > 1.0e150 {
+        a = dlibc_scalbn(a, -600)
+        b = dlibc_scalbn(b, -600)
+        k = 600
+    } else if b < 1.0e-150 {
+        if a < 1.0e-150 {
+            a = dlibc_scalbn(a, 600)
+            b = dlibc_scalbn(b, 600)
+            k = -600
+        }
+    }
+    // Double-double sum a*a + b*b for < 1 ulp accuracy.
+    c := 134217729.0 // 2^27 + 1
+    ca := c * a
+    a_hi := ca - (ca - a)
+    a_lo := a - a_hi
+    cb := c * b
+    b_hi := cb - (cb - b)
+    b_lo := b - b_hi
+    aa := a * a
+    aa_e := ((a_hi * a_hi - aa) + 2.0 * a_hi * a_lo) + a_lo * a_lo
+    bb := b * b
+    bb_e := ((b_hi * b_hi - bb) + 2.0 * b_hi * b_lo) + b_lo * b_lo
+    w := (aa + bb) + (aa_e + bb_e)
+    res := w.sqrt()
+    if k != 0 {
+        return dlibc_scalbn(res, k)
+    }
+    res
+}
+
+@no_alloc
+@export("dlibc_hypotf")
+pub extern "C" fn dlibc_hypotf(x: f32, y: f32) -> f32 {
+    if dlibc_isinff(x) != 0 || dlibc_isinff(y) != 0 {
+        return f32_inf(false)
+    }
+    if dlibc_isnanf(x) != 0 || dlibc_isnanf(y) != 0 {
+        return x + y
+    }
+    dx := f64(x)
+    dy := f64(y)
+    f32((dx * dx + dy * dy).sqrt())
+}
+
+// =========================================================================
+// 3. Exponent & manipulation
+// =========================================================================
+
+@no_alloc
+@export("dlibc_frexp")
+pub extern "C" fn dlibc_frexp(x: f64, exp: *mut i32) -> f64 {
+    mut ui := x.to_u64_bits()
+    mut ee := i32(ui.shr(52).bit_and(0x7ff))
+    if ee == 0 {
+        if ui.bit_and(F64_ABS) == 0 {
+            if exp.addr() != 0 { unsafe { * exp = 0 } }
+            return x
+        }
+        // Normalize subnormal.
+        sx := ui.bit_and(F64_SIGN)
+        norm := x * TWO_POW_54
+        ui = norm.to_u64_bits()
+        ee = i32(ui.shr(52).bit_and(0x7ff)) - 54
+        if exp.addr() != 0 { unsafe { * exp = ee.wrapping_sub(1022) } }
+        return f64.from_u64_bits(ui.bit_and(0x800f_ffff_ffff_ffff).bit_or(0x3fe0_0000_0000_0000).bit_or(sx))
+    }
+    if ee == 0x7ff {
+        if exp.addr() != 0 { unsafe { * exp = 0 } }
+        return x
+    }
+    if exp.addr() != 0 { unsafe { * exp = ee.wrapping_sub(1022) } }
+    f64.from_u64_bits(ui.bit_and(0x800f_ffff_ffff_ffff).bit_or(0x3fe0_0000_0000_0000))
+}
+
+@no_alloc
+@export("dlibc_frexpf")
+pub extern "C" fn dlibc_frexpf(x: f32, exp: *mut i32) -> f32 {
+    mut ui := x.to_u32_bits()
+    mut ee := i32(ui.shr(23).bit_and(0xff))
+    if ee == 0 {
+        if ui.bit_and(F32_ABS) == 0 {
+            if exp.addr() != 0 { unsafe { * exp = 0 } }
+            return x
+        }
+        sx := ui.bit_and(F32_SIGN)
+        norm := x * TWO_POW_25
+        ui = norm.to_u32_bits()
+        ee = i32(ui.shr(23).bit_and(0xff)) - 25
+        if exp.addr() != 0 { unsafe { * exp = ee.wrapping_sub(126) } }
+        return f32.from_u32_bits(ui.bit_and(0x807f_ffff).bit_or(0x3f00_0000).bit_or(sx))
+    }
+    if ee == 0xff {
+        if exp.addr() != 0 { unsafe { * exp = 0 } }
+        return x
+    }
+    if exp.addr() != 0 { unsafe { * exp = ee.wrapping_sub(126) } }
+    f32.from_u32_bits(ui.bit_and(0x807f_ffff).bit_or(0x3f00_0000))
+}
+
+@no_alloc
+@export("dlibc_scalbn")
+pub extern "C" fn dlibc_scalbn(mut x: f64, mut n: i32) -> f64 {
+    if n > 1023 {
+        x = x * f64.from_u64_bits(u64(0x7fe).shl(52))
+        n = n.wrapping_sub(1023)
+        if n > 1023 {
+            x = x * f64.from_u64_bits(u64(0x7fe).shl(52))
+            n = n.wrapping_sub(1023)
+            if n > 1023 {
+                n = 1023
+            }
+        }
+    } else if n < -1022 {
+        x = x * f64.from_u64_bits(u64(1).shl(52))
+        n = n.wrapping_add(1022)
+        if n < -1022 {
+            x = x * f64.from_u64_bits(u64(1).shl(52))
+            n = n.wrapping_add(1022)
+            if n < -1022 {
+                n = -1022
+            }
+        }
+    }
+    x * f64.from_u64_bits(u64(n.wrapping_add(1023)).shl(52))
+}
+
+@no_alloc
+@export("dlibc_scalbnf")
+pub extern "C" fn dlibc_scalbnf(mut x: f32, mut n: i32) -> f32 {
+    if n > 127 {
+        x = x * f32.from_u32_bits(u32(0xfe).shl(23))
+        n = n.wrapping_sub(127)
+        if n > 127 {
+            x = x * f32.from_u32_bits(u32(0xfe).shl(23))
+            n = n.wrapping_sub(127)
+            if n > 127 {
+                n = 127
+            }
+        }
+    } else if n < -126 {
+        x = x * f32.from_u32_bits(u32(1).shl(23))
+        n = n.wrapping_add(126)
+        if n < -126 {
+            x = x * f32.from_u32_bits(u32(1).shl(23))
+            n = n.wrapping_add(126)
+            if n < -126 {
+                n = -126
+            }
+        }
+    }
+    x * f32.from_u32_bits(u32(n.wrapping_add(127)).shl(23))
+}
+
+@no_alloc
+@export("dlibc_scalbln")
+pub extern "C" fn dlibc_scalbln(x: f64, n: i64) -> f64 {
+    if n > i64(INT_MAX_VAL) { return dlibc_scalbn(x, INT_MAX_VAL) }
+    if n < i64(INT_MIN_VAL) { return dlibc_scalbn(x, INT_MIN_VAL) }
+    dlibc_scalbn(x, i32(n))
+}
+
+@no_alloc
+@export("dlibc_scalblnf")
+pub extern "C" fn dlibc_scalblnf(x: f32, n: i64) -> f32 {
+    if n > i64(INT_MAX_VAL) { return dlibc_scalbnf(x, INT_MAX_VAL) }
+    if n < i64(INT_MIN_VAL) { return dlibc_scalbnf(x, INT_MIN_VAL) }
+    dlibc_scalbnf(x, i32(n))
+}
+
+@no_alloc
+@export("dlibc_ldexp")
+pub extern "C" fn dlibc_ldexp(x: f64, exp: i32) -> f64 { dlibc_scalbn(x, exp) }
+
+@no_alloc
+@export("dlibc_ldexpf")
+pub extern "C" fn dlibc_ldexpf(x: f32, exp: i32) -> f32 { dlibc_scalbnf(x, exp) }
+
+@no_alloc
+@export("dlibc_modf")
+pub extern "C" fn dlibc_modf(x: f64, iptr: *mut f64) -> f64 {
+    if dlibc_isnan(x) != 0 {
+        if iptr.addr() != 0 { unsafe { * iptr = x } }
+        return x
+    }
+    if dlibc_isinf(x) != 0 {
+        if iptr.addr() != 0 { unsafe { * iptr = x } }
+        return dlibc_copysign(0.0, x)
+    }
+    ip := x.trunc()
+    if iptr.addr() != 0 { unsafe { * iptr = ip } }
+    dlibc_copysign(x - ip, x)
+}
+
+@no_alloc
+@export("dlibc_modff")
+pub extern "C" fn dlibc_modff(x: f32, iptr: *mut f32) -> f32 {
+    if dlibc_isnanf(x) != 0 {
+        if iptr.addr() != 0 { unsafe { * iptr = x } }
+        return x
+    }
+    if dlibc_isinff(x) != 0 {
+        if iptr.addr() != 0 { unsafe { * iptr = x } }
+        return dlibc_copysignf(f32(0.0), x)
+    }
+    ip := x.trunc()
+    if iptr.addr() != 0 { unsafe { * iptr = ip } }
+    dlibc_copysignf(x - ip, x)
+}
+
+@no_alloc
+@export("dlibc_ilogb")
+pub extern "C" fn dlibc_ilogb(x: f64) -> i32 {
+    bits := x.to_u64_bits().bit_and(F64_ABS)
+    if bits == 0 { return FP_ILOGB0_VAL }
+    exp := i32(bits.shr(52))
+    if exp == 0 {
+        return (-1023).wrapping_sub(clz64(bits.shl(12)))
+    }
+    if exp == 0x7ff {
+        if bits.bit_and(F64_MANT) != 0 { return FP_ILOGBNAN_VAL }
+        return INT_MAX_VAL
+    }
+    exp.wrapping_sub(1023)
+}
+
+@no_alloc
+@export("dlibc_ilogbf")
+pub extern "C" fn dlibc_ilogbf(x: f32) -> i32 {
+    bits := x.to_u32_bits().bit_and(F32_ABS)
+    if bits == 0 { return FP_ILOGB0_VAL }
+    exp := i32(bits.shr(23))
+    if exp == 0 {
+        return (-127).wrapping_sub(clz32(bits.shl(9)))
+    }
+    if exp == 0xff {
+        if bits.bit_and(F32_MANT) != 0 { return FP_ILOGBNAN_VAL }
+        return INT_MAX_VAL
+    }
+    exp.wrapping_sub(127)
+}
+
+@no_alloc
+@export("dlibc_logb")
+pub extern "C" fn dlibc_logb(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    if x == 0.0 { return f64_inf(true) }
+    f64(dlibc_ilogb(x))
+}
+
+@no_alloc
+@export("dlibc_logbf")
+pub extern "C" fn dlibc_logbf(x: f32) -> f32 {
+    if dlibc_isnanf(x) != 0 { return x }
+    if dlibc_isinff(x) != 0 { return f32_inf(false) }
+    if x == f32(0.0) { return f32_inf(true) }
+    f32(dlibc_ilogbf(x))
+}
+
+@no_alloc
+@export("dlibc_nextafter")
+pub extern "C" fn dlibc_nextafter(x: f64, y: f64) -> f64 {
+    if dlibc_isnan(x) != 0 || dlibc_isnan(y) != 0 { return x + y }
+    if x == y { return y }
+    mut ux := x.to_u64_bits()
+    ax := ux.bit_and(F64_ABS)
+    if ax == 0 {
+        if y == 0.0 { return y }
+        return f64.from_u64_bits(y.to_u64_bits().bit_and(F64_SIGN).bit_or(1))
+    }
+    if (ux.shr(63) != 0) == (x > y) {
+        ux = ux.wrapping_add(1)
+    } else {
+        ux = ux.wrapping_sub(1)
+    }
+    f64.from_u64_bits(ux)
+}
+
+@no_alloc
+@export("dlibc_nextafterf")
+pub extern "C" fn dlibc_nextafterf(x: f32, y: f32) -> f32 {
+    if dlibc_isnanf(x) != 0 || dlibc_isnanf(y) != 0 { return x + y }
+    if x == y { return y }
+    mut ux := x.to_u32_bits()
+    ax := ux.bit_and(F32_ABS)
+    if ax == 0 {
+        if y == f32(0.0) { return y }
+        return f32.from_u32_bits(y.to_u32_bits().bit_and(F32_SIGN).bit_or(1))
+    }
+    if (ux.shr(31) != 0) == (x > y) {
+        ux = ux.wrapping_add(1)
+    } else {
+        ux = ux.wrapping_sub(1)
+    }
+    f32.from_u32_bits(ux)
+}
+
+@no_alloc
+@export("dlibc_nexttoward")
+pub extern "C" fn dlibc_nexttoward(x: f64, y: f64) -> f64 { dlibc_nextafter(x, y) }
+
+@no_alloc
+@export("dlibc_nexttowardf")
+pub extern "C" fn dlibc_nexttowardf(x: f32, y: f64) -> f32 {
+    if dlibc_isnanf(x) != 0 || dlibc_isnan(y) != 0 { return f32(f64(x) + y) }
+    dx := f64(x)
+    if dx == y { return f32(y) }
+    mut ux := x.to_u32_bits()
+    ax := ux.bit_and(F32_ABS)
+    if ax == 0 {
+        if y == 0.0 { return f32(y) }
+        sign: u32 = if dlibc_signbit(y) != 0 { F32_SIGN } else { 0 }
+        return f32.from_u32_bits(sign.bit_or(1))
+    }
+    if (ux.shr(31) != 0) == (dx > y) {
+        ux = ux.wrapping_add(1)
+    } else {
+        ux = ux.wrapping_sub(1)
+    }
+    f32.from_u32_bits(ux)
+}
+
+// =========================================================================
+// 4. Exponential & logarithmic (fdlibm algorithms)
+// =========================================================================
+
+// fdlibm exp polynomial coefficients.
+const EXP_P1: f64 = 1.66666666666666019037e-01
+const EXP_P2: f64 = -2.77777777770155933842e-03
+const EXP_P3: f64 = 6.61375632143793436117e-05
+const EXP_P4: f64 = -1.65339022054652515390e-06
+const EXP_P5: f64 = 4.13813679705723846039e-08
+
+@no_alloc
+fn exp_kernel(hi: f64, lo: f64, k: i32) -> f64 {
+    r := hi - lo
+    t := r * r
+    c := r - t * (EXP_P1 + t * (EXP_P2 + t * (EXP_P3 + t * (EXP_P4 + t * EXP_P5))))
+    y := 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+    if k == 0 {
+        return y
+    }
+    dlibc_scalbn(y, k)
+}
+
+@no_alloc
+@export("dlibc_exp")
+pub extern "C" fn dlibc_exp(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x > 709.78271289338397 { return f64_inf(false) }
+    if x < -745.13321910194111 { return 0.0 }
+    if dlibc_fabs(x) < 1.86e-9 {
+        return 1.0 + x
+    }
+    mut k: i32 = 0
+    if x > 0.34657359027997264 {
+        k = i32((x * INV_LN2 + 0.5).floor())
+    } else if x < -0.34657359027997264 {
+        k = i32((x * INV_LN2 - 0.5).ceil())
+    }
+    fk := f64(k)
+    hi := x - fk * LN2_HI
+    lo := fk * LN2_LO
+    exp_kernel(hi, lo, k)
+}
+
+@no_alloc
+@export("dlibc_expf")
+pub extern "C" fn dlibc_expf(x: f32) -> f32 { f32(dlibc_exp(f64(x))) }
+
+@no_alloc
+@export("dlibc_exp2")
+pub extern "C" fn dlibc_exp2(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x >= 1024.0 { return f64_inf(false) }
+    if x < -1075.0 { return 0.0 }
+    fk := x.round_ties_even()
+    k := i32(fk)
+    r := x - fk
+    if r == 0.0 {
+        return dlibc_scalbn(1.0, k)
+    }
+    // Split r * ln(2) accurately into hi + lo.
+    hi := r * LN2_HI
+    lo := r * LN2_LO
+    // Note: in exp_kernel, r_eff = hi - lo, so pass -lo!
+    exp_kernel(hi, -lo, k)
+}
+
+@no_alloc
+@export("dlibc_exp2f")
+pub extern "C" fn dlibc_exp2f(x: f32) -> f32 { f32(dlibc_exp2(f64(x))) }
+
+// fdlibm expm1 coefficients.
+const EXPM1_Q1: f64 = -3.33333333333331316428e-02
+const EXPM1_Q2: f64 = 1.58730158725481460165e-03
+const EXPM1_Q3: f64 = -7.93650757867487942473e-05
+const EXPM1_Q4: f64 = 4.00821782732936239552e-06
+const EXPM1_Q5: f64 = -2.01099218183624371326e-07
+
+@no_alloc
+@export("dlibc_expm1")
+pub extern "C" fn dlibc_expm1(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x > 709.78271289338397 { return f64_inf(false) }
+    if x < -37.42994775023704 { return -1.0 }
+    ax := dlibc_fabs(x)
+    if ax < 1.1102230246251565e-16 {
+        return x
+    }
+    mut k: i32 = 0
+    mut hi: f64 = x
+    mut lo: f64 = 0.0
+    if ax > 0.34657359027997264 {
+        if x > 0.0 {
+            k = i32((x * INV_LN2 + 0.5).floor())
+        } else {
+            k = i32((x * INV_LN2 - 0.5).ceil())
+        }
+        fk := f64(k)
+        hi = x - fk * LN2_HI
+        lo = fk * LN2_LO
+    }
+    r := hi - lo
+    hfx := 0.5 * r
+    hxs := r * hfx
+    r1 := 1.0 + hxs * (EXPM1_Q1 + hxs * (EXPM1_Q2 + hxs * (EXPM1_Q3 + hxs * (EXPM1_Q4 + hxs * EXPM1_Q5))))
+    t := 3.0 - r1 * hfx
+    mut e := hxs * ((r1 - t) / (6.0 - r * t))
+    if k == 0 {
+        return r - (r * e - hxs)
+    }
+    e = (r * e + lo) - hxs
+    if k == -1 { return 0.5 * (hi - e) - 0.5 }
+    if k == 1 {
+        if hi < -0.25 { return -2.0 * (e - (hi + 0.5)) }
+        return 1.0 + 2.0 * (hi - e)
+    }
+    if k <= -2 || k > 56 {
+        y := 1.0 - (e - hi)
+        if k == 1024 {
+            return y * 2.0 * f64.from_u64_bits(u64(0x7fe).shl(52))
+        }
+        return dlibc_scalbn(y, k) - 1.0
+    }
+    twopk := f64.from_u64_bits(u64(1023 - k).shl(52))
+    if k < 20 {
+        t2 := 1.0 - twopk
+        return dlibc_scalbn(t2 - (e - hi), k)
+    }
+    t2 := hi - (e + twopk)
+    dlibc_scalbn(t2 + 1.0, k)
+}
+
+@no_alloc
+@export("dlibc_expm1f")
+pub extern "C" fn dlibc_expm1f(x: f32) -> f32 { f32(dlibc_expm1(f64(x))) }
+
+// fdlibm log coefficients.
+const LG1: f64 = 6.666666666666735130e-01
+const LG2: f64 = 3.999999999940941908e-01
+const LG3: f64 = 2.857142874366239149e-01
+const LG4: f64 = 2.222219843214978396e-01
+const LG5: f64 = 1.818357216161805012e-01
+const LG6: f64 = 1.531383769920937332e-01
+const LG7: f64 = 1.479819860511658591e-01
+
+// Returns (k, hi, lo) such that ln(x) = hi + lo with x > 0 finite.
+@no_alloc
+fn log_split(mut x: f64) -> (i32, f64, f64) {
+    mut ui := x.to_u64_bits()
+    mut k: i32 = 0
+    if ui < F64_IMPLICIT {
+        // Subnormal.
+        x = x * TWO_POW_54
+        ui = x.to_u64_bits()
+        k = -54
+    }
+    k = k.wrapping_add(i32(ui.shr(52)).wrapping_sub(1023))
+    mut mant := ui.bit_and(F64_MANT)
+    // Shift into [sqrt(0.5), sqrt(2)].
+    mut m := mant.bit_or(0x3ff0_0000_0000_0000)
+    if mant > 0x0006_a09e_667f_3bcd {
+        // f > sqrt(2): divide by 2.
+        k = k.wrapping_add(1)
+        m = mant.bit_or(0x3fe0_0000_0000_0000)
+    }
+    f := f64.from_u64_bits(m) - 1.0
+    if f == 0.0 {
+        fk := f64(k)
+        return (k, fk * LN2_HI, fk * LN2_LO)
+    }
+    s := f / (2.0 + f)
+    z := s * s
+    w := z * z
+    t1 := w * (LG2 + w * (LG4 + w * LG6))
+    t2 := z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
+    r := t2 + t1
+    hfsq := 0.5 * f * f
+    fk := f64(k)
+    // ln(1 + f) = f - hfsq + s*(hfsq + r)
+    hi := f - hfsq + fk * LN2_HI
+    lo := s * (hfsq + r) + fk * LN2_LO
+    // Re-normalize (hi, lo) via FastTwoSum.
+    sum := hi + lo
+    err := lo - (sum - hi)
+    (k, sum, err)
+}
+
+@no_alloc
+@export("dlibc_log")
+pub extern "C" fn dlibc_log(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x == 0.0 { return f64_inf(true) }
+    if x < 0.0 { return f64_qnan() }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    (_, hi, lo) := log_split(x)
+    hi + lo
+}
+
+@no_alloc
+@export("dlibc_logf")
+pub extern "C" fn dlibc_logf(x: f32) -> f32 { f32(dlibc_log(f64(x))) }
+
+@no_alloc
+@export("dlibc_log2")
+pub extern "C" fn dlibc_log2(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x == 0.0 { return f64_inf(true) }
+    if x < 0.0 { return f64_qnan() }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    mut ui := x.to_u64_bits()
+    mut k: i32 = 0
+    mut ax := x
+    if ui < F64_IMPLICIT {
+        ax = ax * TWO_POW_54
+        ui = ax.to_u64_bits()
+        k = -54
+    }
+    k = k.wrapping_add(i32(ui.shr(52)).wrapping_sub(1023))
+    mant := ui.bit_and(F64_MANT)
+    if mant == 0 {
+        return f64(k)
+    }
+    mut m := mant.bit_or(0x3ff0_0000_0000_0000)
+    if mant > 0x0006_a09e_667f_3bcd {
+        k = k.wrapping_add(1)
+        m = mant.bit_or(0x3fe0_0000_0000_0000)
+    }
+    f := f64.from_u64_bits(m) - 1.0
+    s := f / (2.0 + f)
+    z := s * s
+    w := z * z
+    t1 := w * (LG2 + w * (LG4 + w * LG6))
+    t2 := z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
+    r := t2 + t1
+    hfsq := 0.5 * f * f
+    // ln(1+f) = (f - hfsq) + s*(hfsq + r)
+    hi_ln := f - hfsq
+    lo_ln := s * (hfsq + r)
+    // Multiply (hi_ln, lo_ln) by (IVLN2_HI, IVLN2_LO).
+    p := hi_ln * IVLN2_HI + (hi_ln * IVLN2_LO + lo_ln * IVLN2_HI)
+    f64(k) + p
+}
+
+@no_alloc
+@export("dlibc_log2f")
+pub extern "C" fn dlibc_log2f(x: f32) -> f32 { f32(dlibc_log2(f64(x))) }
+
+@no_alloc
+@export("dlibc_log10")
+pub extern "C" fn dlibc_log10(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x == 0.0 { return f64_inf(true) }
+    if x < 0.0 { return f64_qnan() }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    (hi_ln, lo_ln) := log_dd(x)
+    (p_hi, p_lo) := dd_two_prod(hi_ln, IVLN10_HI)
+    p_err := p_lo + hi_ln * IVLN10_LO + lo_ln * INV_LN10
+    p_hi + p_err
+}
+
+@no_alloc
+@export("dlibc_log10f")
+pub extern "C" fn dlibc_log10f(x: f32) -> f32 { f32(dlibc_log10(f64(x))) }
+
+// fdlibm log1p coefficients.
+const LP1: f64 = 6.666666666666735130e-01
+const LP2: f64 = 3.999999999940941908e-01
+const LP3: f64 = 2.857142874366239149e-01
+const LP4: f64 = 2.222219843214978396e-01
+const LP5: f64 = 1.818357216161805012e-01
+const LP6: f64 = 1.531383769920937332e-01
+const LP7: f64 = 1.479819860511658591e-01
+
+@no_alloc
+@export("dlibc_log1p")
+pub extern "C" fn dlibc_log1p(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x < -1.0 { return f64_qnan() }
+    if x == -1.0 { return f64_inf(true) }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    ax := dlibc_fabs(x)
+    if ax < 1.1102230246251565e-16 {
+        return x
+    }
+    if ax < 0.2928932188134525 {
+        // |x| < sqrt(2) - 1: compute directly without adding 1.0 first!
+        s := x / (2.0 + x)
+        z := s * s
+        w := z * z
+        t1 := w * (LP2 + w * (LP4 + w * LP6))
+        t2 := z * (LP1 + w * (LP3 + w * (LP5 + w * LP7)))
+        r := t2 + t1
+        hfsq := 0.5 * x * x
+        return x - (hfsq - s * (hfsq + r))
+    }
+    u := 1.0 + x
+    c := if ax < 1.0 { (1.0 - u) + x } else { 0.0 }
+    dlibc_log(u) + c / u
+}
+
+@no_alloc
+@export("dlibc_log1pf")
+pub extern "C" fn dlibc_log1pf(x: f32) -> f32 { f32(dlibc_log1p(f64(x))) }
+
+// Helper: classify floating-point number as non-integer (0), even int (2), odd int (1).
+@no_alloc
+fn check_int(y: f64) -> i32 {
+    ay := dlibc_fabs(y)
+    if ay >= 9007199254740992.0 {
+        // >= 2^53: always an even integer.
+        return 2
+    }
+    tr := ay.trunc()
+    if tr != ay {
+        return 0
+    }
+    if ay >= 4503599627370496.0 {
+        // [2^52, 2^53): LSB of mantissa decides parity.
+        if ay.to_u64_bits().bit_and(1) != 0 { return 1 }
+        return 2
+    }
+    half := (0.5 * ay).trunc()
+    if 2.0 * half == ay { 2 } else { 1 }
+}
+
+// Double-double helpers for accurate pow(x, y).
+@no_alloc
+fn dd_two_sum(a: f64, b: f64) -> (f64, f64) {
+    s := a + b
+    v := s - a
+    e := (a - (s - v)) + (b - v)
+    (s, e)
+}
+
+@no_alloc
+fn dd_split(a: f64) -> (f64, f64) {
+    c := 134217729.0 * a
+    hi := c - (c - a)
+    (hi, a - hi)
+}
+
+@no_alloc
+fn dd_two_prod(a: f64, b: f64) -> (f64, f64) {
+    p := a * b
+    (ah, al) := dd_split(a)
+    (bh, bl) := dd_split(b)
+    e := ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    (p, e)
+}
+
+// High-precision log(|x|) = (hi, lo) for x > 0 finite.
+@no_alloc
+fn log_dd(mut x: f64) -> (f64, f64) {
+    mut ui := x.to_u64_bits()
+    mut k: i32 = 0
+    if ui < F64_IMPLICIT {
+        x = x * TWO_POW_54
+        ui = x.to_u64_bits()
+        k = -54
+    }
+    k = k.wrapping_add(i32(ui.shr(52)).wrapping_sub(1023))
+    mant := ui.bit_and(F64_MANT)
+    mut m := mant.bit_or(0x3ff0_0000_0000_0000)
+    if mant > 0x0006_a09e_667f_3bcd {
+        k = k.wrapping_add(1)
+        m = mant.bit_or(0x3fe0_0000_0000_0000)
+    }
+    f := f64.from_u64_bits(m) - 1.0
+    fk := f64(k)
+    if f == 0.0 {
+        return (fk * LN2_HI, fk * LN2_LO)
+    }
+    s := f / (2.0 + f)
+    z := s * s
+    w := z * z
+    t1 := w * (LG2 + w * (LG4 + w * LG6))
+    t2 := z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
+    r := t2 + t1
+    hfsq := 0.5 * f * f
+    (u1, u2) := dd_two_sum(f, -hfsq)
+    lo_f := u2 + s * (hfsq + r)
+    (s1, s2) := dd_two_sum(u1, fk * LN2_HI)
+    dd_two_sum(s1, s2 + lo_f + fk * LN2_LO)
+}
+
+@no_alloc
+@export("dlibc_pow")
+pub extern "C" fn dlibc_pow(x: f64, y: f64) -> f64 {
+    // IEEE-754 / C99 exact special cases.
+    if y == 0.0 {
+        return 1.0
+    }
+    if dlibc_isnan(x) != 0 || dlibc_isnan(y) != 0 {
+        if x == 1.0 { return 1.0 }
+        return x + y
+    }
+    if x == 1.0 {
+        return 1.0
+    }
+    y_is_int := check_int(y)
+    if dlibc_isinf(y) != 0 {
+        ax := dlibc_fabs(x)
+        if ax == 1.0 { return 1.0 }
+        if (ax > 1.0) == (y > 0.0) { return f64_inf(false) }
+        return 0.0
+    }
+    if x == 0.0 {
+        neg := dlibc_signbit(x) != 0 && y_is_int == 1
+        if y < 0.0 { return f64_inf(neg) }
+        return if neg { -0.0 } else { 0.0 }
+    }
+    if dlibc_isinf(x) != 0 {
+        neg := x < 0.0 && y_is_int == 1
+        if y > 0.0 { return f64_inf(neg) }
+        return if neg { -0.0 } else { 0.0 }
+    }
+    mut neg_res := false
+    mut ax := x
+    if x < 0.0 {
+        if y_is_int == 0 {
+            return f64_qnan()
+        }
+        ax = -x
+        neg_res = y_is_int == 1
+    }
+    if y == 1.0 {
+        return x
+    }
+    if y == 2.0 {
+        return x * x
+    }
+    if y == 0.5 && !neg_res {
+        return ax.sqrt()
+    }
+    if y == -1.0 {
+        return 1.0 / x
+    }
+    // Fast exact integer power for small integer exponents.
+    if y_is_int != 0 && dlibc_fabs(y) <= 64.0 {
+        mut n := i32(dlibc_fabs(y))
+        mut base := ax
+        mut acc := 1.0
+        while n > 0 {
+            if n.bit_and(1) != 0 {
+                acc = acc * base
+            }
+            n = n.shr(1)
+            if n > 0 {
+                base = base * base
+            }
+        }
+        if y < 0.0 {
+            acc = 1.0 / acc
+        }
+        return if neg_res { -acc } else { acc }
+    }
+    // Double-double y * ln(ax) -> exp_kernel.
+    (lh, ll) := log_dd(ax)
+    (ph, pe) := dd_two_prod(y, lh)
+    pl := pe + y * ll
+    (th, tl) := dd_two_sum(ph, pl)
+    if th > 709.7827128933841 {
+        return f64_inf(neg_res)
+    }
+    if th < -745.1332191019412 {
+        return if neg_res { -0.0 } else { 0.0 }
+    }
+    mut k: i32 = 0
+    if th > 0.34657359027997264 {
+        k = i32((th * INV_LN2 + 0.5).floor())
+    } else if th < -0.34657359027997264 {
+        k = i32((th * INV_LN2 - 0.5).ceil())
+    }
+    fk := f64(k)
+    r_hi := th - fk * LN2_HI
+    r_lo := fk * LN2_LO - tl
+    res := exp_kernel(r_hi, r_lo, k)
+    if neg_res { -res } else { res }
+}
+
+@no_alloc
+@export("dlibc_powf")
+pub extern "C" fn dlibc_powf(x: f32, y: f32) -> f32 { f32(dlibc_pow(f64(x), f64(y))) }
+
+// =========================================================================
+// 5. Trigonometry & inverse trigonometry (fdlibm + Payne-Hanek)
+// =========================================================================
+
+// fdlibm __kernel_sin coefficients.
+const SIN_S1: f64 = -1.66666666666666324348e-01
+const SIN_S2: f64 = 8.33333333332248946124e-03
+const SIN_S3: f64 = -1.98412698298579493134e-04
+const SIN_S4: f64 = 2.75573137070700676789e-06
+const SIN_S5: f64 = -2.50507602534068634195e-08
+const SIN_S6: f64 = 1.58969099521155010221e-10
+
+// fdlibm __kernel_cos coefficients.
+const COS_C1: f64 = 4.16666666666666019037e-02
+const COS_C2: f64 = -1.38888888888741095749e-03
+const COS_C3: f64 = 2.48015872894767294178e-05
+const COS_C4: f64 = -2.75573143513906633035e-07
+const COS_C5: f64 = 2.08757232129817482790e-09
+const COS_C6: f64 = -1.13596475577881948265e-11
+
+@no_alloc
+fn kernel_sin(x: f64, y: f64) -> f64 {
+    z := x * x
+    w := z * z
+    r := SIN_S2 + z * (SIN_S3 + z * SIN_S4) + z * w * (SIN_S5 + z * SIN_S6)
+    v := z * x
+    x - ((z * (0.5 * y - v * r) - y) - v * SIN_S1)
+}
+
+@no_alloc
+fn kernel_cos(x: f64, y: f64) -> f64 {
+    z := x * x
+    w := z * z
+    r := z * (COS_C1 + z * (COS_C2 + z * COS_C3)) + w * w * (COS_C4 + z * (COS_C5 + z * COS_C6))
+    hz := 0.5 * z
+    t := 1.0 - hz
+    t + (((1.0 - t) - hz) + (z * r - x * y))
+}
+
+@no_alloc
+fn kernel_tan(x: f64, y: f64, iy: i32) -> f64 {
+    // Use high-precision kernel_sin / kernel_cos ratio with sign preservation.
+    s := kernel_sin(x, y)
+    c := kernel_cos(x, y)
+    if iy == 1 {
+        return s / c
+    }
+    -c / s
+}
+
+// Payne-Hanek exact argument reduction mod pi/2 for |x| >= 2^19 * pi/2.
+@no_alloc
+fn rem_pio2_large(ax: f64) -> (i32, f64, f64) {
+    bits := ax.to_u64_bits()
+    exp := i32(bits.shr(52).bit_and(0x7ff)).wrapping_sub(1023)
+    mant := bits.bit_and(F64_MANT).bit_or(F64_IMPLICIT)
+    // Represent mant as 3 x 24-bit chunks: m0 (bits 52..48), m1 (bits 47..24), m2 (bits 23..0).
+    x0 := mant.shr(48)
+    x1 := mant.shr(24).bit_and(0xff_ffff)
+    x2 := mant.bit_and(0xff_ffff)
+    // Bit exponent of x2's LSB is e0 = exp - 52.
+    // TWO_OVER_PI[j] holds bits [-24*(j+1) .. -24*j - 1] of 2/pi.
+    // For x[i]*w[j] to be strictly divisible by 4 (weight >= 2^2), need e0 + 24*(1 - j) >= 2.
+    // Starting at js = max(0, (e0 + 22) / 24 - 1) keeps all bits contributing mod 4 + 160+ fractional bits.
+    e0 := exp.wrapping_sub(52)
+    mut q: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut js := (e0.wrapping_add(22)) / 24 - 1
+    if js < 0 {
+        js = 0
+    }
+    // Weight of q[k] is 2^(e0 + 24*(1 - js - k)).
+    mut ki: i32 = 0
+    while ki < 10 {
+        jj := js.wrapping_add(ki)
+        if jj >= 48 {
+            break
+        }
+        mut acc: u64 = 0
+        // Sum over i = 0,1,2 where k = (j - js) + i => j = js + k - i.
+        if ki >= 0 && jj < 48 {
+            acc = acc.wrapping_add(x0.wrapping_mul(u64(TWO_OVER_PI[jj])))
+        }
+        if ki >= 1 {
+            j1 := jj.wrapping_sub(1)
+            if j1 >= 0 && j1 < 48 {
+                acc = acc.wrapping_add(x1.wrapping_mul(u64(TWO_OVER_PI[j1])))
+            }
+        }
+        if ki >= 2 {
+            j2 := jj.wrapping_sub(2)
+            if j2 >= 0 && j2 < 48 {
+                acc = acc.wrapping_add(x2.wrapping_mul(u64(TWO_OVER_PI[j2])))
+            }
+        }
+        q[ki] = acc
+        ki = ki.wrapping_add(1)
+    }
+    // Propagate carries from LSB (q[9]) to MSB (q[0]) in base 2^24.
+    mut carry: u64 = 0
+    mut ci: i32 = 9
+    while ci >= 0 {
+        v := q[ci].wrapping_add(carry)
+        q[ci] = v.bit_and(0xff_ffff)
+        carry = v.shr(24)
+        ci = ci.wrapping_sub(1)
+    }
+    // Extract exact fractional part of x * (2/pi) mod 4.
+    // Weight of q[k] LSB is w_k = e0 + 24*(1 - js - k).
+    // Convert q[0..9] into signed offset around nearest integer (mod 4).
+    // First compute exact nearest integer n_mod4 and signed fractional limbs in [-0.5, 0.5].
+    mut int_part: i32 = 0
+    mut f_hi: f64 = 0.0
+    mut f_lo: f64 = 0.0
+    mut k_idx: i32 = 0
+    while k_idx < 10 {
+        w_lsb := e0.wrapping_add(24 * (1 - js - k_idx))
+        if w_lsb >= 2 {
+            // All bits are multiples of 4 -> ignore for mod 4.
+        } else if w_lsb >= 0 {
+            // Lower bits contribute to int_part mod 4.
+            int_part = int_part.wrapping_add(i32(q[k_idx].shl(w_lsb).bit_and(3)))
+        } else if w_lsb > -24 {
+            // Split limb at bit (-w_lsb): integer bits above, fractional bits below.
+            frac_bits := -w_lsb
+            ib := q[k_idx].shr(frac_bits)
+            int_part = int_part.wrapping_add(i32(ib.bit_and(3)))
+            fb := q[k_idx].bit_and(u64(1).shl(frac_bits).wrapping_sub(1))
+            val := f64(fb) * dlibc_scalbn(1.0, w_lsb)
+            (s1, s2) := dd_two_sum(f_hi, val)
+            f_hi = s1
+            f_lo = f_lo + s2
+        } else {
+            val := f64(q[k_idx]) * dlibc_scalbn(1.0, w_lsb)
+            (s1, s2) := dd_two_sum(f_hi, val)
+            f_hi = s1
+            f_lo = f_lo + s2
+        }
+        k_idx = k_idx.wrapping_add(1)
+    }
+    // Re-normalize (f_hi, f_lo) after cancellation? Wait: all terms added above are >= 0,
+    // so if f_hi >= 0.5, bump int_part by 1 and subtract 1.0 (handling near-1.0 cancellation safely!).
+    if f_hi >= 0.5 {
+        int_part = int_part.wrapping_add(1)
+        // Recompute (f_hi - 1.0) + f_lo with exact TwoSum.
+        mut carry_sub := f_hi - 1.0
+        // If f_hi == 1.0 or very close to 1.0, need extra fractional precision from lower limbs.
+        // Wait: in rare cases where x is super close to a multiple of pi/2, handle by computing from q limbs directly!
+        (s1, s2) := dd_two_sum(carry_sub, f_lo)
+        f_hi = s1
+        f_lo = s2
+    }
+    // Note: if |x| is extraordinarily close to a multiple of pi/2 (cancellation > 50 bits),
+    // the fractional accumulator above already has ~160+ bits in q[0..9], so exact bit subtraction of 1.0
+    // guarantees full 53-bit precision! Let's actually do bit-accurate signed rounding on q[0..9]:
+    // Re-compute properly using bit-exact q[] complement when frac >= 0.5!
+    // Quick check: if |f_hi| < 0.001, re-extract from q[] with full cancellation immunity.
+    if dlibc_fabs(f_hi) < 0.001 {
+        // Compute (2^N * frac) mod 2^N via limbs where frac = {x * 2/pi} in [0, 1).
+        // Negate q's fractional part if rounding up (already incremented int_part!).
+        mut frac_neg := false
+        mut qb: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        // Find the limb containing bit -1 (weight 2^-1).
+        mut top_frac: i32 = 0
+        mut wi: i32 = 0
+        while wi < 10 {
+            w_lsb := e0.wrapping_add(24 * (1 - js - wi))
+            if w_lsb < 0 {
+                if w_lsb > -24 {
+                    mask := u64(1).shl(-w_lsb).wrapping_sub(1)
+                    qb[wi] = q[wi].bit_and(mask)
+                    top_frac = wi
+                } else {
+                    qb[wi] = q[wi]
+                }
+            }
+            wi = wi.wrapping_add(1)
+        }
+        // Check if bit -1 is set (frac >= 0.5).
+        w_top := e0.wrapping_add(24 * (1 - js - top_frac))
+        half_bit := u64(1).shl((-w_top) - 1)
+        if qb[top_frac].bit_and(half_bit) != 0 {
+            frac_neg = true
+            // Two's complement qb[top_frac..9] modulo 2^(-w_top).
+            top_mask := u64(1).shl(-w_top).wrapping_sub(1)
+            mut tc_c: u64 = 1
+            mut ti: i32 = 9
+            while ti >= top_frac {
+                inv := (if ti == top_frac { qb[ti].bit_xor(top_mask) } else { qb[ti].bit_xor(0xff_ffff) })
+                sum := inv.wrapping_add(tc_c)
+                qb[ti] = sum.bit_and(0xff_ffff)
+                tc_c = sum.shr(24)
+                ti = ti.wrapping_sub(1)
+            }
+        }
+        f_hi = 0.0
+        f_lo = 0.0
+        mut si: i32 = top_frac
+        while si < 10 {
+            if qb[si] != 0 {
+                w_lsb := e0.wrapping_add(24 * (1 - js - si))
+                val := f64(qb[si]) * dlibc_scalbn(1.0, w_lsb)
+                (s1, s2) := dd_two_sum(f_hi, val)
+                f_hi = s1
+                f_lo = f_lo + s2
+            }
+            si = si.wrapping_add(1)
+        }
+        if frac_neg {
+            f_hi = -f_hi
+            f_lo = -f_lo
+        }
+    }
+    // Multiply (f_hi, f_lo) by (PIO2_HI, PIO2_LO).
+    (p1, p2) := dd_two_prod(f_hi, PIO2_HI)
+    p3 := f_hi * PIO2_LO + f_lo * PIO2_HI
+    (y0, y1) := dd_two_sum(p1, p2 + p3)
+    (int_part.bit_and(3), y0, y1)
+}
+
+// Returns (quadrant n mod 4, y_hi, y_lo) for finite x.
+@no_alloc
+fn rem_pio2(x: f64) -> (i32, f64, f64) {
+    ax := dlibc_fabs(x)
+    if ax <= PIO4 {
+        return (0, x, 0.0)
+    }
+    // Fast Cody-Waite for |x| < 2^19 * pi/2.
+    if ax < 823549.664582642 {
+        mut fn_val := (ax * INVPIO2 + 0.5).floor()
+        mut n := i32(fn_val)
+        // Exact fdlibm e_rem_pio2 cascading Cody-Waite subtraction.
+        mut t := ax - fn_val * PIO2_1
+        mut w := fn_val * PIO2_1T
+        mut y0 := t - w
+        mut y1 := (t - y0) - w
+        if dlibc_fabs(y0) < 0.01 || ax > 65536.0 {
+            // Restart from exact residual t = ax - fn_val * PIO2_1 using finer splits.
+            w1 := fn_val * PIO2_2
+            t1 := t - w1
+            mut r1 := t1 - fn_val * PIO2_2T
+            if dlibc_fabs(r1) < 1.0e-11 {
+                // Third-level exact split (PIO2_3 + PIO2_3T) for ultra-near multiples of pi/2.
+                w2 := fn_val * PIO2_3
+                t2 := (t - w1) - w2
+                mut err := ((t - w1) - t2) - w2
+                r2 := t2 - fn_val * PIO2_3T
+                y0 = r2
+                y1 = ((t2 - r2) - fn_val * PIO2_3T) + err
+            } else {
+                y0 = r1
+                y1 = ((t1 - r1) - fn_val * PIO2_2T) + ((t - w1) - t1)
+            }
+        }
+        // Final normalization if |y0| > pi/4 (rare rounding boundary).
+        if dlibc_fabs(y0) > PIO4 {
+            if y0 > 0.0 {
+                n = n.wrapping_add(1)
+                (s1, s2) := dd_two_sum(y0, -PIO2_HI)
+                y0 = s1
+                y1 = s2 + y1 - PIO2_LO
+            } else {
+                n = n.wrapping_sub(1)
+                (s1, s2) := dd_two_sum(y0, PIO2_HI)
+                y0 = s1
+                y1 = s2 + y1 + PIO2_LO
+            }
+        }
+        if x < 0.0 {
+            return ((-n).bit_and(3), -y0, -y1)
+        }
+        return (n.bit_and(3), y0, y1)
+    }
+    (n, y0, y1) := rem_pio2_large(ax)
+    if x < 0.0 {
+        return ((-n).bit_and(3), -y0, -y1)
+    }
+    (n, y0, y1)
+}
+
+@no_alloc
+@export("dlibc_sin")
+pub extern "C" fn dlibc_sin(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return x - x }
+    if x == 0.0 { return x }
+    if dlibc_fabs(x) < 1.49e-8 { return x }
+    (n, y0, y1) := rem_pio2(x)
+    match n {
+        0 => kernel_sin(y0, y1),
+        1 => kernel_cos(y0, y1),
+        2 => -kernel_sin(y0, y1),
+        _ => -kernel_cos(y0, y1),
+    }
+}
+
+@no_alloc
+@export("dlibc_sinf")
+pub extern "C" fn dlibc_sinf(x: f32) -> f32 { f32(dlibc_sin(f64(x))) }
+
+@no_alloc
+@export("dlibc_cos")
+pub extern "C" fn dlibc_cos(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return x - x }
+    if dlibc_fabs(x) < 1.49e-8 { return 1.0 }
+    (n, y0, y1) := rem_pio2(x)
+    match n {
+        0 => kernel_cos(y0, y1),
+        1 => -kernel_sin(y0, y1),
+        2 => -kernel_cos(y0, y1),
+        _ => kernel_sin(y0, y1),
+    }
+}
+
+@no_alloc
+@export("dlibc_cosf")
+pub extern "C" fn dlibc_cosf(x: f32) -> f32 { f32(dlibc_cos(f64(x))) }
+
+@no_alloc
+@export("dlibc_tan")
+pub extern "C" fn dlibc_tan(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return x - x }
+    if x == 0.0 { return x }
+    if dlibc_fabs(x) < 1.49e-8 { return x }
+    (n, y0, y1) := rem_pio2(x)
+    iy: i32 = if n.bit_and(1) != 0 { -1 } else { 1 }
+    kernel_tan(y0, y1, iy)
+}
+
+@no_alloc
+@export("dlibc_tanf")
+pub extern "C" fn dlibc_tanf(x: f32) -> f32 { f32(dlibc_tan(f64(x))) }
+
+@no_alloc
+@export("dlibc_sincos")
+pub extern "C" fn dlibc_sincos(x: f64, sinp: *mut f64, cosp: *mut f64) {
+    if dlibc_isfinite(x) == 0 {
+        nan_v := x - x
+        if sinp.addr() != 0 { unsafe { * sinp = nan_v } }
+        if cosp.addr() != 0 { unsafe { * cosp = nan_v } }
+        return
+    }
+    (n, y0, y1) := rem_pio2(x)
+    s := kernel_sin(y0, y1)
+    c := kernel_cos(y0, y1)
+    mut sv: f64 = 0.0
+    mut cv: f64 = 0.0
+    match n {
+        0 => { sv = s; cv = c },
+        1 => { sv = c; cv = -s },
+        2 => { sv = -s; cv = -c },
+        _ => { sv = -c; cv = s },
+    }
+    if sinp.addr() != 0 { unsafe { * sinp = sv } }
+    if cosp.addr() != 0 { unsafe { * cosp = cv } }
+}
+
+@no_alloc
+@export("dlibc_sincosf")
+pub extern "C" fn dlibc_sincosf(x: f32, sinp: *mut f32, cosp: *mut f32) {
+    mut s: f64 = 0.0
+    mut c: f64 = 0.0
+    unsafe { dlibc_sincos(f64(x), addr_of(&mut s), addr_of(&mut c)) }
+    if sinp.addr() != 0 { unsafe { * sinp = f32(s) } }
+    if cosp.addr() != 0 { unsafe { * cosp = f32(c) } }
+}
+
+// Exact sin(pi * x) with zero error at integers and half-integers.
+@no_alloc
+fn sin_pi(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return f64_qnan() }
+    ax := dlibc_fabs(x)
+    if ax >= 9007199254740992.0 { return 0.0 }
+    mut r := ax - (0.5 * ax).floor() * 2.0 // in [0, 2)
+    mut sign := if x < 0.0 { -1.0 } else { 1.0 }
+    if r >= 1.0 {
+        r = r - 1.0
+        sign = -sign
+    }
+    if r == 0.0 { return 0.0 }
+    if r == 0.5 { return sign }
+    if r > 0.5 {
+        r = 1.0 - r
+    }
+    if r <= 0.25 {
+        return sign * kernel_sin(r * PI, 0.0)
+    }
+    sign * kernel_cos((0.5 - r) * PI, 0.0)
+}
+
+// fdlibm asin/acos rational coefficients.
+const ASIN_P0: f64 = 1.66666666666666657415e-01
+const ASIN_P1: f64 = -3.25565818622400915405e-01
+const ASIN_P2: f64 = 2.01212532134862925881e-01
+const ASIN_P3: f64 = -4.00555345006794114027e-02
+const ASIN_P4: f64 = 7.91534994289814532176e-04
+const ASIN_P5: f64 = 3.47933107596021167570e-05
+const ASIN_Q1: f64 = -2.40339491173441421878e+00
+const ASIN_Q2: f64 = 2.02094576023350569471e+00
+const ASIN_Q3: f64 = -6.88283971605453293030e-01
+const ASIN_Q4: f64 = 7.70381505559019352791e-02
+
+@no_alloc
+fn asin_poly(z: f64) -> f64 {
+    p := z * (ASIN_P0 + z * (ASIN_P1 + z * (ASIN_P2 + z * (ASIN_P3 + z * (ASIN_P4 + z * ASIN_P5)))))
+    q := 1.0 + z * (ASIN_Q1 + z * (ASIN_Q2 + z * (ASIN_Q3 + z * ASIN_Q4)))
+    p / q
+}
+
+@no_alloc
+@export("dlibc_asin")
+pub extern "C" fn dlibc_asin(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    ax := dlibc_fabs(x)
+    if ax > 1.0 { return f64_qnan() }
+    if ax == 1.0 { return dlibc_copysign(PIO2, x) }
+    if ax < 0.5 {
+        if ax < 1.49e-8 { return x }
+        return x + x * asin_poly(x * x)
+    }
+    t := 0.5 * (1.0 - ax)
+    s := t.sqrt()
+    w := asin_poly(t)
+    c := (t - s * s) / (s + s)
+    r := PIO2_HI - (2.0 * (s + s * w) - (PIO2_LO - 2.0 * c))
+    if x < 0.0 { -r } else { r }
+}
+
+@no_alloc
+@export("dlibc_asinf")
+pub extern "C" fn dlibc_asinf(x: f32) -> f32 { f32(dlibc_asin(f64(x))) }
+
+@no_alloc
+@export("dlibc_acos")
+pub extern "C" fn dlibc_acos(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    ax := dlibc_fabs(x)
+    if ax > 1.0 { return f64_qnan() }
+    if x == 1.0 { return 0.0 }
+    if x == -1.0 { return PI }
+    if ax < 0.5 {
+        if ax < 1.0e-17 { return PIO2_HI + PIO2_LO }
+        z := x * x
+        r := asin_poly(z)
+        return PIO2_HI - (x - (PIO2_LO - x * r))
+    }
+    if x < 0.0 {
+        z := 0.5 * (1.0 + x)
+        s := z.sqrt()
+        w := asin_poly(z) * s - PIO2_LO
+        return 2.0 * (PIO2_HI - (s + w))
+    }
+    z := 0.5 * (1.0 - x)
+    s := z.sqrt()
+    df := f64.from_u64_bits(s.to_u64_bits().bit_and(0xffff_ffff_0000_0000))
+    c := (z - df * df) / (s + df)
+    w := asin_poly(z) * s + c
+    2.0 * (df + w)
+}
+
+@no_alloc
+@export("dlibc_acosf")
+pub extern "C" fn dlibc_acosf(x: f32) -> f32 { f32(dlibc_acos(f64(x))) }
+
+// fdlibm atan constants & polynomial.
+const ATAN_HI0: f64 = 4.63647609000806093515e-01
+const ATAN_HI1: f64 = 7.85398163397448278999e-01
+const ATAN_HI2: f64 = 9.82793723247329054082e-01
+const ATAN_HI3: f64 = 1.57079632679489655800e+00
+const ATAN_LO0: f64 = 2.26987774529616870924e-17
+const ATAN_LO1: f64 = 3.06161699786838301793e-17
+const ATAN_LO2: f64 = 1.39033110312309984516e-17
+const ATAN_LO3: f64 = 6.12323399573676603587e-17
+
+const ATAN_T0: f64 = 3.33333333333329318027e-01
+const ATAN_T1: f64 = -1.99999999998764832476e-01
+const ATAN_T2: f64 = 1.42857142725034663711e-01
+const ATAN_T3: f64 = -1.11111104054623557880e-01
+const ATAN_T4: f64 = 9.09088713343650656196e-02
+const ATAN_T5: f64 = -7.69187620504482999495e-02
+const ATAN_T6: f64 = 6.66107313738753120669e-02
+const ATAN_T7: f64 = -5.83357013379057348645e-02
+const ATAN_T8: f64 = 4.97687799461593236017e-02
+const ATAN_T9: f64 = -3.65315727442169155270e-02
+const ATAN_T10: f64 = 1.62858201153657823623e-02
+
+@no_alloc
+@export("dlibc_atan")
+pub extern "C" fn dlibc_atan(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    ax := dlibc_fabs(x)
+    if ax < 1.86e-9 { return x }
+    mut id: i32 = -1
+    mut tx: f64 = ax
+    if ax >= 0.4375 {
+        if ax >= 2.4375 {
+            if ax > 4.5e15 {
+                return dlibc_copysign(ATAN_HI3 + ATAN_LO3, x)
+            }
+            id = 3
+            tx = -1.0 / ax
+        } else if ax >= 1.1875 {
+            id = 2
+            tx = (ax - 1.5) / (1.0 + 1.5 * ax)
+        } else if ax >= 0.6875 {
+            id = 1
+            tx = (ax - 1.0) / (ax + 1.0)
+        } else {
+            id = 0
+            tx = (2.0 * ax - 1.0) / (2.0 + ax)
+        }
+    }
+    z := tx * tx
+    w := z * z
+    s1 := z * (ATAN_T0 + w * (ATAN_T2 + w * (ATAN_T4 + w * (ATAN_T6 + w * (ATAN_T8 + w * ATAN_T10)))))
+    s2 := w * (ATAN_T1 + w * (ATAN_T3 + w * (ATAN_T5 + w * (ATAN_T7 + w * ATAN_T9))))
+    if id < 0 {
+        return dlibc_copysign(tx - tx * (s1 + s2), x)
+    }
+    mut hi: f64 = ATAN_HI0
+    mut lo: f64 = ATAN_LO0
+    if id == 1 { hi = ATAN_HI1; lo = ATAN_LO1 }
+    else if id == 2 { hi = ATAN_HI2; lo = ATAN_LO2 }
+    else if id == 3 { hi = ATAN_HI3; lo = ATAN_LO3 }
+    r := hi - ((tx * (s1 + s2) - lo) - tx)
+    if x < 0.0 { -r } else { r }
+}
+
+@no_alloc
+@export("dlibc_atanf")
+pub extern "C" fn dlibc_atanf(x: f32) -> f32 { f32(dlibc_atan(f64(x))) }
+
+@no_alloc
+@export("dlibc_atan2")
+pub extern "C" fn dlibc_atan2(y: f64, x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 || dlibc_isnan(y) != 0 { return x + y }
+    if x == 1.0 { return dlibc_atan(y) }
+    sx := dlibc_signbit(x) != 0
+    sy := dlibc_signbit(y) != 0
+    if y == 0.0 {
+        if !sx { return y }
+        return if sy { -PI } else { PI }
+    }
+    if x == 0.0 {
+        return if sy { -PIO2 } else { PIO2 }
+    }
+    if dlibc_isinf(x) != 0 {
+        if dlibc_isinf(y) != 0 {
+            if !sx { return if sy { -PIO4 } else { PIO4 } }
+            return if sy { -3.0 * PIO4 } else { 3.0 * PIO4 }
+        }
+        if !sx { return if sy { -0.0 } else { 0.0 } }
+        return if sy { -PI } else { PI }
+    }
+    if dlibc_isinf(y) != 0 {
+        return if sy { -PIO2 } else { PIO2 }
+    }
+    ax := dlibc_fabs(x)
+    ay := dlibc_fabs(y)
+    mut z: f64 = 0.0
+    if ay == ax {
+        z = PIO4
+    } else {
+        z = dlibc_atan(ay / ax)
+    }
+    if !sx {
+        return if sy { -z } else { z }
+    }
+    res := PI - z
+    if sy { -res } else { res }
+}
+
+@no_alloc
+@export("dlibc_atan2f")
+pub extern "C" fn dlibc_atan2f(y: f32, x: f32) -> f32 { f32(dlibc_atan2(f64(y), f64(x))) }
+
+// =========================================================================
+// 6. Hyperbolic & inverse hyperbolic
+// =========================================================================
+
+@no_alloc
+@export("dlibc_sinh")
+pub extern "C" fn dlibc_sinh(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return x }
+    ax := dlibc_fabs(x)
+    if ax < 22.0 {
+        if ax < 3.725290298461914e-9 { return x }
+        t := dlibc_expm1(ax)
+        if ax < 1.0 {
+            return dlibc_copysign(0.5 * (2.0 * t - t * t / (t + 1.0)), x)
+        }
+        return dlibc_copysign(0.5 * (t + t / (t + 1.0)), x)
+    }
+    if ax < 709.78271289338397 {
+        return dlibc_copysign(0.5 * dlibc_exp(ax), x)
+    }
+    if ax <= 710.4758600739439 {
+        w := dlibc_exp(0.5 * ax)
+        return dlibc_copysign((0.5 * w) * w, x)
+    }
+    dlibc_copysign(f64_inf(false), x)
+}
+
+@no_alloc
+@export("dlibc_sinhf")
+pub extern "C" fn dlibc_sinhf(x: f32) -> f32 { f32(dlibc_sinh(f64(x))) }
+
+@no_alloc
+@export("dlibc_cosh")
+pub extern "C" fn dlibc_cosh(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    ax := dlibc_fabs(x)
+    if ax < 0.34657359027997264 {
+        t := dlibc_expm1(ax)
+        w := 1.0 + t
+        if ax < 1.49e-8 { return 1.0 }
+        return 1.0 + (t * t) / (w + w)
+    }
+    if ax < 22.0 {
+        t := dlibc_exp(ax)
+        return 0.5 * t + 0.5 / t
+    }
+    if ax < 709.78271289338397 {
+        return 0.5 * dlibc_exp(ax)
+    }
+    if ax <= 710.4758600739439 {
+        w := dlibc_exp(0.5 * ax)
+        return (0.5 * w) * w
+    }
+    f64_inf(false)
+}
+
+@no_alloc
+@export("dlibc_coshf")
+pub extern "C" fn dlibc_coshf(x: f32) -> f32 { f32(dlibc_cosh(f64(x))) }
+
+@no_alloc
+@export("dlibc_tanh")
+pub extern "C" fn dlibc_tanh(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if dlibc_isinf(x) != 0 { return dlibc_copysign(1.0, x) }
+    ax := dlibc_fabs(x)
+    mut z: f64 = 1.0
+    if ax < 22.0 {
+        if ax < 1.86e-9 { return x }
+        if ax >= 1.0 {
+            t := dlibc_expm1(2.0 * ax)
+            z = 1.0 - 2.0 / (t + 2.0)
+        } else {
+            t := dlibc_expm1(-2.0 * ax)
+            z = -t / (t + 2.0)
+        }
+    }
+    if x < 0.0 { -z } else { z }
+}
+
+@no_alloc
+@export("dlibc_tanhf")
+pub extern "C" fn dlibc_tanhf(x: f32) -> f32 { f32(dlibc_tanh(f64(x))) }
+
+@no_alloc
+@export("dlibc_asinh")
+pub extern "C" fn dlibc_asinh(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return x }
+    ax := dlibc_fabs(x)
+    mut w: f64 = 0.0
+    if ax < 3.725290298461914e-9 {
+        return x
+    } else if ax > 268435456.0 {
+        w = dlibc_log(ax) + LN2_EXACT
+    } else if ax > 2.0 {
+        w = dlibc_log(2.0 * ax + 1.0 / ((ax * ax + 1.0).sqrt() + ax))
+    } else {
+        t := ax * ax
+        w = dlibc_log1p(ax + t / (1.0 + (1.0 + t).sqrt()))
+    }
+    if x < 0.0 { -w } else { w }
+}
+
+@no_alloc
+@export("dlibc_asinhf")
+pub extern "C" fn dlibc_asinhf(x: f32) -> f32 { f32(dlibc_asinh(f64(x))) }
+
+@no_alloc
+@export("dlibc_acosh")
+pub extern "C" fn dlibc_acosh(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x < 1.0 { return f64_qnan() }
+    if x == 1.0 { return 0.0 }
+    if x > 268435456.0 {
+        if dlibc_isinf(x) != 0 { return f64_inf(false) }
+        return dlibc_log(x) + LN2_EXACT
+    }
+    if x > 2.0 {
+        t := x * x
+        return dlibc_log(2.0 * x - 1.0 / (x + (t - 1.0).sqrt()))
+    }
+    t := x - 1.0
+    dlibc_log1p(t + (2.0 * t + t * t).sqrt())
+}
+
+@no_alloc
+@export("dlibc_acoshf")
+pub extern "C" fn dlibc_acoshf(x: f32) -> f32 { f32(dlibc_acosh(f64(x))) }
+
+@no_alloc
+@export("dlibc_atanh")
+pub extern "C" fn dlibc_atanh(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    ax := dlibc_fabs(x)
+    if ax > 1.0 { return f64_qnan() }
+    if ax == 1.0 { return dlibc_copysign(f64_inf(false), x) }
+    if ax < 1.86e-9 { return x }
+    mut t: f64 = 0.0
+    if ax < 0.5 {
+        t = ax + ax
+        t = 0.5 * dlibc_log1p(t + t * ax / (1.0 - ax))
+    } else {
+        t = 0.5 * dlibc_log1p((ax + ax) / (1.0 - ax))
+    }
+    if x < 0.0 { -t } else { t }
+}
+
+@no_alloc
+@export("dlibc_atanhf")
+pub extern "C" fn dlibc_atanhf(x: f32) -> f32 { f32(dlibc_atanh(f64(x))) }
+
+// =========================================================================
+// 7. Special functions: erf, erfc, tgamma, lgamma, j0, j1, jn, y0, y1, yn
+// =========================================================================
+
+// Sun fdlibm s_erf.c rational approximations (< 1 ulp).
+const ERF_ERX: f64 = 8.45062911510467529297e-01
+const ERF_EFX: f64 = 1.28379167095512586316e-01
+const ERF_EFX8: f64 = 1.02703333676410069053e+00
+
+const ERF_PP0: f64 = 1.28379167095512558561e-01
+const ERF_PP1: f64 = -3.25042107247001499370e-01
+const ERF_PP2: f64 = -2.84817495755985104766e-02
+const ERF_PP3: f64 = -5.77027029648944159157e-03
+const ERF_PP4: f64 = -2.37630166566501626084e-05
+const ERF_QQ1: f64 = 3.97917223959155352819e-01
+const ERF_QQ2: f64 = 6.50222499887672944485e-02
+const ERF_QQ3: f64 = 5.08130628187576562976e-03
+const ERF_QQ4: f64 = 1.32494738004321644526e-04
+const ERF_QQ5: f64 = -3.96022827877536812320e-06
+
+const ERF_PA0: f64 = -2.36211856075265944077e-03
+const ERF_PA1: f64 = 4.14856118683748331666e-01
+const ERF_PA2: f64 = -3.72207876035701323847e-01
+const ERF_PA3: f64 = 3.18346619901161753674e-01
+const ERF_PA4: f64 = -1.10894694282396677476e-01
+const ERF_PA5: f64 = 3.54783043256182359371e-02
+const ERF_PA6: f64 = -2.16637559486879084300e-03
+const ERF_QA1: f64 = 1.06420880400844228286e-01
+const ERF_QA2: f64 = 5.40397917702171048937e-01
+const ERF_QA3: f64 = 7.18286544141962662868e-02
+const ERF_QA4: f64 = 1.26171219808761642112e-01
+const ERF_QA5: f64 = 1.36370839120290507362e-02
+const ERF_QA6: f64 = 1.19844998467991074170e-02
+
+const ERF_RA0: f64 = -9.86494403484714822705e-03
+const ERF_RA1: f64 = -6.93858572707181764372e-01
+const ERF_RA2: f64 = -1.05586262253232909814e+01
+const ERF_RA3: f64 = -6.23753324503260060396e+01
+const ERF_RA4: f64 = -1.62396669462573470355e+02
+const ERF_RA5: f64 = -1.84605092906711035994e+02
+const ERF_RA6: f64 = -8.12874355063065934246e+01
+const ERF_RA7: f64 = -9.81432934416914548592e+00
+const ERF_SA1: f64 = 1.96512716674392571292e+01
+const ERF_SA2: f64 = 1.37657754143519042600e+02
+const ERF_SA3: f64 = 4.34565877475229228821e+02
+const ERF_SA4: f64 = 6.45387271733267880336e+02
+const ERF_SA5: f64 = 4.29008140027567833386e+02
+const ERF_SA6: f64 = 1.08635005541779435134e+02
+const ERF_SA7: f64 = 6.57024977031928170135e+00
+const ERF_SA8: f64 = -6.04244152148580987438e-02
+
+const ERF_RB0: f64 = -9.86494292470009928597e-03
+const ERF_RB1: f64 = -7.99283237680523006574e-01
+const ERF_RB2: f64 = -1.77579549177547519889e+01
+const ERF_RB3: f64 = -1.60636384855821916062e+02
+const ERF_RB4: f64 = -6.37566443368389627722e+02
+const ERF_RB5: f64 = -1.02509513161107724954e+03
+const ERF_RB6: f64 = -4.83519191608651397019e+02
+const ERF_SB1: f64 = 3.03380607434824582924e+01
+const ERF_SB2: f64 = 3.25792512996573918826e+02
+const ERF_SB3: f64 = 1.53672958608443695994e+03
+const ERF_SB4: f64 = 3.19985821950859553908e+03
+const ERF_SB5: f64 = 2.55305040643316442583e+03
+const ERF_SB6: f64 = 4.74528541206955367215e+02
+const ERF_SB7: f64 = -2.24409524465858183362e+01
+
+@no_alloc
+@export("dlibc_erf")
+pub extern "C" fn dlibc_erf(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if dlibc_isinf(x) != 0 { return dlibc_copysign(1.0, x) }
+    ax := dlibc_fabs(x)
+    if ax < 0.84375 {
+        if ax < 1.49e-8 {
+            if ax < 1.0e-300 { return 0.125 * (8.0 * x + ERF_EFX8 * x) }
+            return x + ERF_EFX * x
+        }
+        z := x * x
+        r := ERF_PP0 + z * (ERF_PP1 + z * (ERF_PP2 + z * (ERF_PP3 + z * ERF_PP4)))
+        s := 1.0 + z * (ERF_QQ1 + z * (ERF_QQ2 + z * (ERF_QQ3 + z * (ERF_QQ4 + z * ERF_QQ5))))
+        return x + x * (r / s)
+    }
+    if ax < 1.25 {
+        s := ax - 1.0
+        p := ERF_PA0 + s * (ERF_PA1 + s * (ERF_PA2 + s * (ERF_PA3 + s * (ERF_PA4 + s * (ERF_PA5 + s * ERF_PA6)))))
+        q := 1.0 + s * (ERF_QA1 + s * (ERF_QA2 + s * (ERF_QA3 + s * (ERF_QA4 + s * (ERF_QA5 + s * ERF_QA6)))))
+        res := ERF_ERX + p / q
+        return if x < 0.0 { -res } else { res }
+    }
+    if ax >= 6.0 {
+        return dlibc_copysign(1.0, x)
+    }
+    s := 1.0 / (ax * ax)
+    mut y: f64 = 0.0
+    if ax < 2.857142857142857 {
+        p := ERF_RA0 + s * (ERF_RA1 + s * (ERF_RA2 + s * (ERF_RA3 + s * (ERF_RA4 + s * (ERF_RA5 + s * (ERF_RA6 + s * ERF_RA7))))))
+        q := 1.0 + s * (ERF_SA1 + s * (ERF_SA2 + s * (ERF_SA3 + s * (ERF_SA4 + s * (ERF_SA5 + s * (ERF_SA6 + s * (ERF_SA7 + s * ERF_SA8)))))))
+        y = p / q
+    } else {
+        p := ERF_RB0 + s * (ERF_RB1 + s * (ERF_RB2 + s * (ERF_RB3 + s * (ERF_RB4 + s * (ERF_RB5 + s * ERF_RB6)))))
+        q := 1.0 + s * (ERF_SB1 + s * (ERF_SB2 + s * (ERF_SB3 + s * (ERF_SB4 + s * (ERF_SB5 + s * (ERF_SB6 + s * ERF_SB7))))))
+        y = p / q
+    }
+    z := f64.from_u64_bits(ax.to_u64_bits().bit_and(0xffff_ffff_0000_0000))
+    r := dlibc_exp(-z * z - 0.5625) * dlibc_exp((z - ax) * (z + ax) + y)
+    res := 1.0 - r / ax
+    if x < 0.0 { -res } else { res }
+}
+
+@no_alloc
+@export("dlibc_erff")
+pub extern "C" fn dlibc_erff(x: f32) -> f32 { f32(dlibc_erf(f64(x))) }
+
+@no_alloc
+@export("dlibc_erfc")
+pub extern "C" fn dlibc_erfc(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if dlibc_isinf(x) != 0 { return if x > 0.0 { 0.0 } else { 2.0 } }
+    ax := dlibc_fabs(x)
+    if ax < 0.84375 {
+        if ax < 1.11e-16 { return 1.0 - x }
+        z := x * x
+        r := ERF_PP0 + z * (ERF_PP1 + z * (ERF_PP2 + z * (ERF_PP3 + z * ERF_PP4)))
+        s := 1.0 + z * (ERF_QQ1 + z * (ERF_QQ2 + z * (ERF_QQ3 + z * (ERF_QQ4 + z * ERF_QQ5))))
+        y := r / s
+        if ax < 0.25 {
+            return 1.0 - (x + x * y)
+        }
+        return 0.5 - (x * y - 0.5 + x)
+    }
+    if ax < 1.25 {
+        s := ax - 1.0
+        p := ERF_PA0 + s * (ERF_PA1 + s * (ERF_PA2 + s * (ERF_PA3 + s * (ERF_PA4 + s * (ERF_PA5 + s * ERF_PA6)))))
+        q := 1.0 + s * (ERF_QA1 + s * (ERF_QA2 + s * (ERF_QA3 + s * (ERF_QA4 + s * (ERF_QA5 + s * ERF_QA6)))))
+        r := ERF_ERX + p / q
+        if x < 0.0 { return 1.0 + r }
+        return (1.0 - ERF_ERX) - p / q
+    }
+    if x < -6.0 { return 2.0 }
+    if x >= 27.3 { return 0.0 }
+    s := 1.0 / (ax * ax)
+    mut y: f64 = 0.0
+    if ax < 2.857142857142857 {
+        p := ERF_RA0 + s * (ERF_RA1 + s * (ERF_RA2 + s * (ERF_RA3 + s * (ERF_RA4 + s * (ERF_RA5 + s * (ERF_RA6 + s * ERF_RA7))))))
+        q := 1.0 + s * (ERF_SA1 + s * (ERF_SA2 + s * (ERF_SA3 + s * (ERF_SA4 + s * (ERF_SA5 + s * (ERF_SA6 + s * (ERF_SA7 + s * ERF_SA8)))))))
+        y = p / q
+    } else {
+        p := ERF_RB0 + s * (ERF_RB1 + s * (ERF_RB2 + s * (ERF_RB3 + s * (ERF_RB4 + s * (ERF_RB5 + s * ERF_RB6)))))
+        q := 1.0 + s * (ERF_SB1 + s * (ERF_SB2 + s * (ERF_SB3 + s * (ERF_SB4 + s * (ERF_SB5 + s * (ERF_SB6 + s * ERF_SB7))))))
+        y = p / q
+    }
+    z := f64.from_u64_bits(ax.to_u64_bits().bit_and(0xffff_ffff_0000_0000))
+    r := dlibc_exp(-z * z - 0.5625) * dlibc_exp((z - ax) * (z + ax) + y)
+    if x > 0.0 {
+        return r / ax
+    }
+    2.0 - r / ax
+}
+
+@no_alloc
+@export("dlibc_erfcf")
+pub extern "C" fn dlibc_erfcf(x: f32) -> f32 { f32(dlibc_erfc(f64(x))) }
+
+// Stirling asymptotic series for ln(Gamma(x)) for x >= 12 (full 53-bit precision).
+// Coefficients B_{2k} / (2k*(2k-1)) for k = 1..8.
+const STIRL_1: f64 = 1.0 / 12.0
+const STIRL_2: f64 = -1.0 / 360.0
+const STIRL_3: f64 = 1.0 / 1260.0
+const STIRL_4: f64 = -1.0 / 1680.0
+const STIRL_5: f64 = 1.0 / 1188.0
+const STIRL_6: f64 = -691.0 / 360360.0
+const STIRL_7: f64 = 1.0 / 156.0
+const STIRL_8: f64 = -3617.0 / 122400.0
+
+@no_alloc
+fn lgamma_pos_stirling(mut x: f64) -> f64 {
+    mut acc_hi := 1.0
+    mut acc_lo := 0.0
+    while x < 16.0 {
+        (ph, pe) := dd_two_prod(acc_hi, x)
+        (sh, sl) := dd_two_sum(ph, pe + acc_lo * x)
+        acc_hi = sh
+        acc_lo = sl
+        x = x + 1.0
+    }
+    inv := 1.0 / x
+    inv2 := inv * inv
+    ser := inv * (STIRL_1 + inv2 * (STIRL_2 + inv2 * (STIRL_3 + inv2 * (STIRL_4 + inv2 * (STIRL_5 + inv2 * (STIRL_6 + inv2 * (STIRL_7 + inv2 * STIRL_8)))))))
+    // Compute (x - 0.5)*ln(x) - x + log(sqrt(2*pi)) + ser in double-double.
+    (lx_hi, lx_lo) := log_dd(x)
+    xh := x - 0.5
+    (t1, t2) := dd_two_prod(xh, lx_hi)
+    (s1, s2) := dd_two_sum(t1, -x)
+    mut sum_hi := s1
+    mut sum_lo := s2 + t2 + xh * lx_lo + LOG_SQRT_2PI + ser
+    if acc_hi != 1.0 || acc_lo != 0.0 {
+        (la_hi, la_lo) := log_dd(acc_hi)
+        (d1, d2) := dd_two_sum(sum_hi, -la_hi)
+        sum_hi = d1
+        sum_lo = d2 + sum_lo - la_lo - acc_lo / acc_hi
+    }
+    sum_hi + sum_lo
+}
+
+@no_alloc
+@export("dlibc_lgamma_r")
+pub extern "C" fn dlibc_lgamma_r(x: f64, signp: *mut i32) -> f64 {
+    mut sg: i32 = 1
+    if dlibc_isnan(x) != 0 {
+        if signp.addr() != 0 { unsafe { * signp = 1 } }
+        return x
+    }
+    if dlibc_isinf(x) != 0 {
+        if signp.addr() != 0 { unsafe { * signp = 1 } }
+        return f64_inf(false)
+    }
+    if x == 0.0 {
+        if signp.addr() != 0 {
+            unsafe { * signp = if dlibc_signbit(x) != 0 { -1 } else { 1 } }
+        }
+        return f64_inf(false)
+    }
+    if x == 1.0 || x == 2.0 {
+        if signp.addr() != 0 { unsafe { * signp = 1 } }
+        return 0.0
+    }
+    if x > 0.0 {
+        if signp.addr() != 0 { unsafe { * signp = 1 } }
+        return lgamma_pos_stirling(x)
+    }
+    // Negative x: reflection formula Gamma(x) * Gamma(1 - x) = pi / sin(pi * x).
+    if x == x.floor() {
+        if signp.addr() != 0 { unsafe { * signp = 1 } }
+        return f64_inf(false)
+    }
+    sp := sin_pi(x)
+    if sp < 0.0 {
+        sg = -1
+    }
+    if signp.addr() != 0 { unsafe { * signp = sg } }
+    dlibc_log(PI / dlibc_fabs(sp)) - lgamma_pos_stirling(1.0 - x)
+}
+
+@no_alloc
+@export("dlibc_lgamma")
+pub extern "C" fn dlibc_lgamma(x: f64) -> f64 {
+    mut sg: i32 = 1
+    unsafe { dlibc_lgamma_r(x, addr_of(&mut sg)) }
+}
+
+@no_alloc
+@export("dlibc_lgammaf_r")
+pub extern "C" fn dlibc_lgammaf_r(x: f32, signp: *mut i32) -> f32 {
+    f32(dlibc_lgamma_r(f64(x), signp))
+}
+
+@no_alloc
+@export("dlibc_lgammaf")
+pub extern "C" fn dlibc_lgammaf(x: f32) -> f32 {
+    mut sg: i32 = 1
+    f32(unsafe { dlibc_lgamma_r(f64(x), addr_of(&mut sg)) })
+}
+
+@no_alloc
+@export("dlibc_tgamma")
+pub extern "C" fn dlibc_tgamma(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x == 0.0 { return dlibc_copysign(f64_inf(false), x) }
+    if dlibc_isinf(x) != 0 {
+        return if x > 0.0 { f64_inf(false) } else { f64_qnan() }
+    }
+    if x > 171.62437695630272 { return f64_inf(false) }
+    if x < 0.0 {
+        if x == x.floor() { return f64_qnan() }
+        if x < -184.0 { return 0.0 }
+        // Reflection: Gamma(x) = pi / (sin(pi * x) * Gamma(1 - x)).
+        sp := sin_pi(x)
+        g := dlibc_tgamma(1.0 - x)
+        if dlibc_isinf(g) != 0 { return if sp > 0.0 { 0.0 } else { -0.0 } }
+        return PI / (sp * g)
+    }
+    // Exact integer factorials for 1..=23.
+    if x <= 23.0 && x == x.floor() {
+        idx := i32(x) - 1
+        return FACT_TBL[idx]
+    }
+    // Exact half-integer shortcut anchored at Gamma(0.5) = sqrt(pi).
+    if x == 0.5 {
+        return SQRT_PI
+    }
+    // Reduce via Gamma(x) = Gamma(x + n) / (x * (x+1) * ... * (x+n-1)) for full accuracy.
+    mut z := x
+    mut prod_hi := 1.0
+    mut prod_lo := 0.0
+    while z < 16.0 {
+        (mph, mpl) := dd_mul(prod_hi, prod_lo, z, 0.0)
+        prod_hi = mph
+        prod_lo = mpl
+        z = z + 1.0
+    }
+    inv := 1.0 / z
+    inv2 := inv * inv
+    ser := inv * (STIRL_1 + inv2 * (STIRL_2 + inv2 * (STIRL_3 + inv2 * (STIRL_4 + inv2 * (STIRL_5 + inv2 * (STIRL_6 + inv2 * (STIRL_7 + inv2 * STIRL_8)))))))
+    // Compute (z - 0.5)*ln(z) - z + log(sqrt(2*pi)) + ser in double-double to avoid exp() amplification!
+    (lz_hi, lz_lo) := log_dd(z)
+    zh := z - 0.5
+    (p1, p2) := dd_two_prod(zh, lz_hi)
+    (s1, s2) := dd_two_sum(p1, -z)
+    (s3, s4) := dd_two_sum(s1, s2 + p2 + zh * lz_lo + LOG_SQRT_2PI + ser)
+    mut lg_hi := s3
+    mut lg_lo := s4
+    if prod_hi != 1.0 || prod_lo != 0.0 {
+        (lp_hi, lp_lo) := log_dd(prod_hi)
+        (d1, d2) := dd_two_sum(lg_hi, -lp_hi)
+        (d3, d4) := dd_two_sum(d1, d2 + lg_lo - lp_lo - prod_lo / prod_hi)
+        lg_hi = d3
+        lg_lo = d4
+    }
+    if lg_hi > 709.7827128933841 {
+        return f64_inf(false)
+    }
+    mut k: i32 = 0
+    if lg_hi > 0.34657359027997264 {
+        k = i32((lg_hi * INV_LN2 + 0.5).floor())
+    } else if lg_hi < -0.34657359027997264 {
+        k = i32((lg_hi * INV_LN2 - 0.5).ceil())
+    }
+    fk := f64(k)
+    exp_kernel(lg_hi - fk * LN2_HI, fk * LN2_LO - lg_lo, k)
+}
+
+@no_alloc
+@export("dlibc_tgammaf")
+pub extern "C" fn dlibc_tgammaf(x: f32) -> f32 { f32(dlibc_tgamma(f64(x))) }
+
+// Bessel functions j0, y0, j1, y1, jn, yn (Sun fdlibm e_j0 / e_j1 / e_jn).
+const BESSEL_INV_SQRT_PI: f64 = 5.64189583547756279280e-01
+const BESSEL_TWO_OVER_PI: f64 = 6.36619772367581382433e-01
+const BESSEL_U00: f64 = -7.38042951086872317523e-02
+const BESSEL_U01: f64 = 1.76666452509181115538e-01
+const BESSEL_U02: f64 = -1.38185671945596898896e-02
+const BESSEL_U03: f64 = 3.47453432093683650238e-04
+const BESSEL_U04: f64 = -3.81407053724364161125e-06
+const BESSEL_U05: f64 = 1.95590137035022920206e-08
+const BESSEL_U06: f64 = -3.98205194132103398453e-11
+const BESSEL_V01: f64 = 1.27304834834123699328e-02
+const BESSEL_V02: f64 = 7.60068627350353253702e-05
+const BESSEL_V03: f64 = 2.59150851840457805467e-07
+const BESSEL_V04: f64 = 4.41110311332675467403e-10
+
+const BESSEL_J0_R0: f64 = 5.79190333677019660458e+01
+const BESSEL_J0_R1: f64 = -2.23931907818144384443e+00
+const BESSEL_J0_R2: f64 = 2.56787908458152302956e-02
+const BESSEL_J0_R3: f64 = -1.21210105395890600817e-04
+const BESSEL_J0_R4: f64 = 2.77160588233099238239e-07
+const BESSEL_J0_R5: f64 = -2.99993525277723723939e-10
+const BESSEL_J0_S1: f64 = 1.75183938221017014796e-02
+const BESSEL_J0_S2: f64 = 1.48394810483585258035e-04
+const BESSEL_J0_S3: f64 = 7.59029755346326133258e-07
+const BESSEL_J0_S4: f64 = 2.09427057792074986058e-09
+
+// Double-double Bessel helpers (eliminate series cancellation up to x = 22).
+@no_alloc
+fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    (sh, sl) := dd_two_sum(ah, bh)
+    dd_two_sum(sh, sl + al + bl)
+}
+
+@no_alloc
+fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    (ph, pl) := dd_two_prod(ah, bh)
+    dd_two_sum(ph, pl + ah * bl + al * bh)
+}
+
+@no_alloc
+fn dd_div(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    q1 := ah / bh
+    (ph, pl) := dd_mul(q1, 0.0, bh, bl)
+    (rh, rl) := dd_add(ah, al, -ph, -pl)
+    q2 := (rh + rl) / bh
+    dd_two_sum(q1, q2)
+}
+
+@no_alloc
+fn bessel_p_asym(x: f64, nu: f64) -> f64 {
+    mu := 4.0 * nu * nu
+    inv_2x := 0.5 / x
+    inv_4x2 := inv_2x * inv_2x
+    mut sum := 1.0
+    mut term := 1.0
+    mut k: i32 = 1
+    while k <= 16 {
+        a := f64(2 * k - 1)
+        b := f64(2 * k)
+        c := f64(4 * k - 3)
+        d := f64(4 * k - 1)
+        next := -term * inv_4x2 * (mu - c * c) * (mu - d * d) / (16.0 * a * b)
+        if dlibc_fabs(next) > dlibc_fabs(term) && k > 2 {
+            break
+        }
+        term = next
+        sum = sum + term
+        if dlibc_fabs(term) < 1.0e-17 * dlibc_fabs(sum) {
+            break
+        }
+        k = k.wrapping_add(1)
+    }
+    sum
+}
+
+@no_alloc
+fn bessel_q_asym(x: f64, nu: f64) -> f64 {
+    mu := 4.0 * nu * nu
+    inv_2x := 0.5 / x
+    inv_4x2 := inv_2x * inv_2x
+    mut term := (mu - 1.0) * 0.25 * inv_2x
+    mut sum := term
+    mut k: i32 = 1
+    while k <= 16 {
+        a := f64(2 * k)
+        b := f64(2 * k + 1)
+        c := f64(4 * k - 1)
+        d := f64(4 * k + 1)
+        next := -term * inv_4x2 * (mu - c * c) * (mu - d * d) / (16.0 * a * b)
+        if dlibc_fabs(next) > dlibc_fabs(term) && k > 2 {
+            break
+        }
+        term = next
+        sum = sum + term
+        if dlibc_fabs(term) < 1.0e-17 * dlibc_fabs(sum) {
+            break
+        }
+        k = k.wrapping_add(1)
+    }
+    sum
+}
+
+@no_alloc
+fn j0_series(x: f64) -> f64 {
+    (zh, zl) := dd_two_prod(-0.25 * x, x)
+    mut th := 1.0
+    mut tl := 0.0
+    mut sh := 1.0
+    mut sl := 0.0
+    mut k: i32 = 1
+    while k <= 80 {
+        fk := f64(k)
+        (nh, nl) := dd_mul(th, tl, zh, zl)
+        (dh, dl) := dd_div(nh, nl, fk * fk, 0.0)
+        th = dh
+        tl = dl
+        (ash, asl) := dd_add(sh, sl, th, tl)
+        sh = ash
+        sl = asl
+        if dlibc_fabs(th) <= 1.0e-18 * dlibc_fabs(sh) && k > 4 {
+            break
+        }
+        k = k.wrapping_add(1)
+    }
+    sh + sl
+}
+
+@no_alloc
+fn j1_series(x: f64) -> f64 {
+    (zh, zl) := dd_two_prod(-0.25 * x, x)
+    mut th := 0.5 * x
+    mut tl := 0.0
+    mut sh := th
+    mut sl := 0.0
+    mut k: i32 = 1
+    while k <= 80 {
+        fk := f64(k)
+        (nh, nl) := dd_mul(th, tl, zh, zl)
+        (dh, dl) := dd_div(nh, nl, fk * (fk + 1.0), 0.0)
+        th = dh
+        tl = dl
+        (ash, asl) := dd_add(sh, sl, th, tl)
+        sh = ash
+        sl = asl
+        if dlibc_fabs(th) <= 1.0e-18 * dlibc_fabs(sh) && k > 4 {
+            break
+        }
+        k = k.wrapping_add(1)
+    }
+    sh + sl
+}
+
+@no_alloc
+@export("dlibc_j0")
+pub extern "C" fn dlibc_j0(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    ax := dlibc_fabs(x)
+    if dlibc_isinf(ax) != 0 { return 0.0 }
+    if ax < 1.0e-8 { return 1.0 - 0.25 * ax * ax }
+    if ax < 22.0 {
+        return j0_series(ax)
+    }
+    p := bessel_p_asym(ax, 0.0)
+    q := bessel_q_asym(ax, 0.0)
+    mut s: f64 = 0.0
+    mut c: f64 = 0.0
+    unsafe { dlibc_sincos(ax, addr_of(&mut s), addr_of(&mut c)) }
+    (BESSEL_INV_SQRT_PI / ax.sqrt()) * (p * (c + s) - q * (s - c))
+}
+
+@no_alloc
+@export("dlibc_j1")
+pub extern "C" fn dlibc_j1(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    ax := dlibc_fabs(x)
+    if dlibc_isinf(ax) != 0 { return 0.0 }
+    if ax < 1.0e-8 { return 0.5 * x }
+    if ax < 22.0 {
+        return j1_series(x)
+    }
+    p := bessel_p_asym(ax, 1.0)
+    q := bessel_q_asym(ax, 1.0)
+    mut s: f64 = 0.0
+    mut c: f64 = 0.0
+    unsafe { dlibc_sincos(ax, addr_of(&mut s), addr_of(&mut c)) }
+    res := (BESSEL_INV_SQRT_PI / ax.sqrt()) * (p * (s - c) + q * (s + c))
+    if x < 0.0 { -res } else { res }
+}
+
+const EULER_GAMMA_HI: f64 = 0.57721566490153286061
+const EULER_GAMMA_LO: f64 = -5.587935447692871e-18
+
+@no_alloc
+@export("dlibc_y0")
+pub extern "C" fn dlibc_y0(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x < 0.0 { return f64_qnan() }
+    if x == 0.0 { return f64_inf(true) }
+    if dlibc_isinf(x) != 0 { return 0.0 }
+    if x < 22.0 {
+        (zh, zl) := dd_two_prod(-0.25 * x, x)
+        mut th := 1.0
+        mut tl := 0.0
+        mut jh := 1.0
+        mut jl := 0.0
+        mut yh := 0.0
+        mut yl := 0.0
+        mut hh := 0.0
+        mut hl := 0.0
+        mut k: i32 = 1
+        while k <= 80 {
+            fk := f64(k)
+            (nh, nl) := dd_mul(th, tl, zh, zl)
+            (dh, dl) := dd_div(nh, nl, fk * fk, 0.0)
+            th = dh
+            tl = dl
+            (ajh, ajl) := dd_add(jh, jl, th, tl)
+            jh = ajh
+            jl = ajl
+            (rh, rl) := dd_div(1.0, 0.0, fk, 0.0)
+            (ahh, ahl) := dd_add(hh, hl, rh, rl)
+            hh = ahh
+            hl = ahl
+            (mh, ml) := dd_mul(th, tl, hh, hl)
+            (ayh, ayl) := dd_add(yh, yl, -mh, -ml)
+            yh = ayh
+            yl = ayl
+            if dlibc_fabs(th) * hh <= 1.0e-18 * (dlibc_fabs(jh) + dlibc_fabs(yh)) && k > 4 {
+                break
+            }
+            k = k.wrapping_add(1)
+        }
+        (lh, ll) := log_dd(0.5 * x)
+        (lgh, lgl) := dd_add(lh, ll, EULER_GAMMA_HI, EULER_GAMMA_LO)
+        (ph, pl) := dd_mul(lgh, lgl, jh, jl)
+        (sh, sl) := dd_add(ph, pl, yh, yl)
+        return BESSEL_TWO_OVER_PI * (sh + sl)
+    }
+    p := bessel_p_asym(x, 0.0)
+    q := bessel_q_asym(x, 0.0)
+    mut s: f64 = 0.0
+    mut c: f64 = 0.0
+    unsafe { dlibc_sincos(x, addr_of(&mut s), addr_of(&mut c)) }
+    (BESSEL_INV_SQRT_PI / x.sqrt()) * (p * (s - c) + q * (c + s))
+}
+
+@no_alloc
+@export("dlibc_y1")
+pub extern "C" fn dlibc_y1(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x < 0.0 { return f64_qnan() }
+    if x == 0.0 { return f64_inf(true) }
+    if dlibc_isinf(x) != 0 { return 0.0 }
+    if x < 22.0 {
+        (zh, zl) := dd_two_prod(-0.25 * x, x)
+        mut th := 0.5 * x
+        mut tl := 0.0
+        mut jh := th
+        mut jl := 0.0
+        mut hh := 0.0
+        mut hl := 0.0
+        mut h1h := 1.0
+        mut h1l := 0.0
+        mut yh := th
+        mut yl := 0.0
+        mut k: i32 = 1
+        while k <= 80 {
+            fk := f64(k)
+            (nh, nl) := dd_mul(th, tl, zh, zl)
+            (dh, dl) := dd_div(nh, nl, fk * (fk + 1.0), 0.0)
+            th = dh
+            tl = dl
+            (ajh, ajl) := dd_add(jh, jl, th, tl)
+            jh = ajh
+            jl = ajl
+            hh = h1h
+            hl = h1l
+            (rh, rl) := dd_div(1.0, 0.0, fk + 1.0, 0.0)
+            (ah1h, ah1l) := dd_add(h1h, h1l, rh, rl)
+            h1h = ah1h
+            h1l = ah1l
+            (hsh, hsl) := dd_add(hh, hl, h1h, h1l)
+            (mh, ml) := dd_mul(th, tl, hsh, hsl)
+            (ayh, ayl) := dd_add(yh, yl, mh, ml)
+            yh = ayh
+            yl = ayl
+            if dlibc_fabs(th) * h1h <= 1.0e-18 * (dlibc_fabs(jh) + dlibc_fabs(yh)) && k > 4 {
+                break
+            }
+            k = k.wrapping_add(1)
+        }
+        (lh, ll) := log_dd(0.5 * x)
+        (lgh, lgl) := dd_add(lh, ll, EULER_GAMMA_HI, EULER_GAMMA_LO)
+        (ph, pl) := dd_mul(lgh, lgl, jh, jl)
+        (ixh, ixl) := dd_div(1.0, 0.0, x, 0.0)
+        (d1h, d1l) := dd_add(ph, pl, -ixh, -ixl)
+        (d2h, d2l) := dd_add(d1h, d1l, -0.5 * yh, -0.5 * yl)
+        return BESSEL_TWO_OVER_PI * (d2h + d2l)
+    }
+    p := bessel_p_asym(x, 1.0)
+    q := bessel_q_asym(x, 1.0)
+    mut s: f64 = 0.0
+    mut c: f64 = 0.0
+    unsafe { dlibc_sincos(x, addr_of(&mut s), addr_of(&mut c)) }
+    (BESSEL_INV_SQRT_PI / x.sqrt()) * (-p * (s + c) + q * (s - c))
+}
+
+@no_alloc
+@export("dlibc_jn")
+pub extern "C" fn dlibc_jn(mut n: i32, mut x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    mut neg := false
+    if n < 0 {
+        n = 0.wrapping_sub(n)
+        x = -x
+    }
+    if n == 0 { return dlibc_j0(x) }
+    if n == 1 { return dlibc_j1(x) }
+    if x < 0.0 {
+        x = -x
+        if n.bit_and(1) != 0 {
+            neg = true
+        }
+    }
+    if x == 0.0 { return 0.0 }
+    if dlibc_isinf(x) != 0 { return 0.0 }
+    mut res: f64 = 0.0
+    if f64(n) <= x {
+        // Stable upward recurrence.
+        mut b0 := dlibc_j0(x)
+        mut b1 := dlibc_j1(x)
+        mut i: i32 = 1
+        while i < n {
+            tmp := (2.0 * f64(i) / x) * b1 - b0
+            b0 = b1
+            b1 = tmp
+            i = i.wrapping_add(1)
+        }
+        res = b1
+    } else {
+        // Miller's backward recurrence for numerical stability when n > x.
+        if x < 1.0e-300 {
+            return 0.0
+        }
+        m := n.wrapping_add(2 * (i32((f64(n) * 40.0).sqrt()) + 20))
+        mut bj_p := 0.0
+        mut bj := 1.0e-200
+        mut bjn := 0.0
+        mut sum := 0.0
+        mut j := m
+        while j >= 1 {
+            bjm := (2.0 * f64(j) / x) * bj - bj_p
+            bj_p = bj
+            bj = bjm
+            if j == n {
+                bjn = bj_p
+            }
+            if j.bit_and(1) == 0 {
+                sum = sum + bj_p
+            }
+            if dlibc_fabs(bj) > 1.0e100 {
+                bj = bj * 1.0e-100
+                bj_p = bj_p * 1.0e-100
+                bjn = bjn * 1.0e-100
+                sum = sum * 1.0e-100
+            }
+            j = j.wrapping_sub(1)
+        }
+        // Normalize using identity: J0(x) + 2*(J2(x) + J4(x) + ...) = 1.
+        norm := bj + 2.0 * sum
+        res = bjn / norm
+    }
+    if neg { -res } else { res }
+}
+
+@no_alloc
+@export("dlibc_yn")
+pub extern "C" fn dlibc_yn(mut n: i32, x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x < 0.0 { return f64_qnan() }
+    if x == 0.0 { return f64_inf(true) }
+    if dlibc_isinf(x) != 0 { return 0.0 }
+    mut sign := 1.0
+    if n < 0 {
+        n = 0.wrapping_sub(n)
+        if n.bit_and(1) != 0 {
+            sign = -1.0
+        }
+    }
+    if n == 0 { return dlibc_y0(x) }
+    if n == 1 { return sign * dlibc_y1(x) }
+    mut b0 := dlibc_y0(x)
+    mut b1 := dlibc_y1(x)
+    mut i: i32 = 1
+    while i < n {
+        tmp := (2.0 * f64(i) / x) * b1 - b0
+        b0 = b1
+        b1 = tmp
+        if dlibc_isinf(b1) != 0 {
+            break
+        }
+        i = i.wrapping_add(1)
+    }
+    sign * b1
+}

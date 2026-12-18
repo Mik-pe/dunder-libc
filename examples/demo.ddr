@@ -1,0 +1,77 @@
+capability unsafe, stdio
+
+import std.ffi as ffi
+import ..src.types as ty
+import ..src.string as st
+import ..src.alloc as al
+import ..src.stdlib as sl
+import ..src.math as m
+import ..src.stdio as io
+import ..src.printf as pf
+import ..src.time as tm
+import ..src.regex as rx
+
+extern "C" fn demo_va_next(ctx: *mut u8, kind: u32, out: *mut ty.DlibcVaVal) {
+    unsafe {
+        if kind == ty.DLIBC_VA_F64 {
+            val := ctx.cast<f64>().read()
+            out.bits = val.to_u64_bits()
+            out.kind = kind
+            out.pad = 0
+        } else {
+            out.bits = u64(0)
+            out.kind = kind
+            out.pad = 0
+        }
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        // string + alloc + stdlib
+        src := c"Hello from dunder-libc!".as_ptr().cast<u8>()
+        n := st.dlibc_strlen(src)
+        copy := sl.dlibc_strdup(src)
+        if copy.is_null() {
+            return 1
+        }
+        _ := io.dlibc_puts(copy.cast_const())
+        al.dlibc_free(copy)
+        assert(n == usize(23))
+
+        // math + printf (via va callback bridge)
+        pi_sin := m.dlibc_sin(0.0)
+        e_val := m.dlibc_exp(1.0)
+        assert(pi_sin == 0.0)
+        mut fbuf: [u8; 64] = [0; 64]
+        mut arg := e_val
+        written := pf.dlibc_vsnprintf_va(
+            addr_of_mut(fbuf[0]),
+            usize(64),
+            c"e = %.6f".as_ptr().cast<u8>(),
+            demo_va_next,
+            addr_of_mut(arg).cast<u8>(),
+        )
+        assert(written > 0)
+        _ := io.dlibc_puts(addr_of(&fbuf[0]))
+
+        // time
+        mut epoch: i64 = 0
+        mut g := ffi.zeroed<ty.Tm>()
+        _ := tm.dlibc_gmtime_r(addr_of(&epoch), addr_of(&mut g))
+        mut tbuf: [u8; 32] = [0; 32]
+        _ := tm.dlibc_strftime(addr_of_mut(tbuf[0]), usize(32), c"epoch = %F %T UTC".as_ptr().cast<u8>(), addr_of(&g))
+        _ := io.dlibc_puts(addr_of(&tbuf[0]))
+
+        // regex
+        mut re := ffi.zeroed<rx.DlibcRegexT>()
+        if rx.dlibc_regcomp(addr_of_mut(re), c"[0-9]{4}-[0-9]{2}-[0-9]{2}".as_ptr().cast<u8>(), rx.REG_EXTENDED) != 0 {
+            return 2
+        }
+        matched := rx.dlibc_regexec(addr_of(&re), addr_of(&tbuf[0]), usize(0), ffi.null_mut<rx.DlibcRegmatchT>(), 0)
+        rx.dlibc_regfree(addr_of_mut(re))
+        assert(matched == 0)
+        _ := io.dlibc_puts(c"regex matched ISO date OK".as_ptr().cast<u8>())
+    }
+    0
+}

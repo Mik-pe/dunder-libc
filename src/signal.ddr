@@ -1,0 +1,247 @@
+capability unsafe
+
+@cfg(os = "linux")
+import sys
+import .types as ty
+import .errno as err
+import .os.mod as os
+
+// POSIX <signal.h> implementation. Zero Dunder heap allocations.
+
+pub const SIG_DFL: usize = 0
+pub const SIG_IGN: usize = 1
+pub const SIG_ERR: usize = 0xffffffffffffffff
+
+pub const SIG_BLOCK: i32 = 1
+pub const SIG_UNBLOCK: i32 = 2
+pub const SIG_SETMASK: i32 = 3
+
+@repr(C)
+pub struct DlibcSigaction {
+    handler: *mut u8,
+    mask: u64,
+    flags: i32,
+    pad: i32,
+}
+
+@cfg(os = "macos")
+@repr(C)
+struct DarwinSigaction {
+    handler: *mut u8,
+    mask: u32,
+    flags: i32,
+}
+
+@cfg(os = "macos")
+@link("c")
+extern "C" {
+    @link_name("signal")
+    fn c_signal(signum: i32, handler: *mut u8) -> *mut u8
+    @link_name("sigaction")
+    fn c_sigaction(signum: i32, act: *const DarwinSigaction, oldact: *mut DarwinSigaction) -> i32
+    @link_name("sigprocmask")
+    fn c_sigprocmask(how: i32, set: *const u32, oldset: *mut u32) -> i32
+}
+
+@cfg(os = "linux")
+@repr(C)
+struct LinuxSigaction {
+    handler: *mut u8,
+    flags: u64,
+    restorer: *mut u8,
+    mask: u64,
+}
+
+@cfg(os = "linux")
+const LINUX_SYS_RT_SIGACTION: i64 = 134
+@cfg(os = "linux")
+const LINUX_SYS_RT_SIGPROCMASK: i64 = 135
+
+@no_alloc
+fn valid_sig(signum: i32) -> bool {
+    signum >= 1 && signum <= 64
+}
+
+pub unsafe fn dlibc_sigemptyset(set: *mut u64) -> i32 {
+    if set.is_null() {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    set.write(u64(0))
+    0
+}
+
+pub unsafe fn dlibc_sigfillset(set: *mut u64) -> i32 {
+    if set.is_null() {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    set.write(u64(0xffffffffffffffff))
+    0
+}
+
+pub unsafe fn dlibc_sigaddset(set: *mut u64, signum: i32) -> i32 {
+    if set.is_null() || !valid_sig(signum) {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    bit := u64(1).shl(i64(signum.wrapping_sub(1)))
+    set.write(set.read().bit_or(bit))
+    0
+}
+
+pub unsafe fn dlibc_sigdelset(set: *mut u64, signum: i32) -> i32 {
+    if set.is_null() || !valid_sig(signum) {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    bit := u64(1).shl(i64(signum.wrapping_sub(1)))
+    set.write(set.read().bit_and(bit.bit_not()))
+    0
+}
+
+pub unsafe fn dlibc_sigismember(set: *const u64, signum: i32) -> i32 {
+    if set.is_null() || !valid_sig(signum) {
+        err.dlibc_set_errno(ty.EINVAL)
+        return -1
+    }
+    bit := u64(1).shl(i64(signum.wrapping_sub(1)))
+    if set.read().bit_and(bit) != u64(0) { 1 } else { 0 }
+}
+
+pub unsafe fn dlibc_kill(pid: i32, sig: i32) -> i32 {
+    os.os_kill(pid, sig)
+}
+
+pub unsafe fn dlibc_raise(sig: i32) -> i32 {
+    os.os_kill(os.os_getpid(), sig)
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_signal(signum: i32, handler: *mut u8) -> *mut u8 {
+    c_signal(signum, handler)
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_signal(signum: i32, handler: *mut u8) -> *mut u8 {
+    mut act := LinuxSigaction {
+        handler: handler,
+        flags: u64(0x10000000), // SA_RESTART
+        restorer: ptr(0).cast<u8>().cast_mut(),
+        mask: u64(0),
+    }
+    mut old := LinuxSigaction {
+        handler: ptr(0).cast<u8>().cast_mut(),
+        flags: u64(0),
+        restorer: ptr(0).cast<u8>().cast_mut(),
+        mask: u64(0),
+    }
+    r := sys.linux_syscall(
+        LINUX_SYS_RT_SIGACTION,
+        i64(signum),
+        i64(addr_of(&act).addr().cast_signed()),
+        i64(addr_of(&mut old).addr().cast_signed()),
+        8,
+        0,
+        0,
+    )
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return ptr(SIG_ERR).cast<u8>().cast_mut()
+    }
+    old.handler
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_sigaction(signum: i32, act: *const DlibcSigaction, oldact: *mut DlibcSigaction) -> i32 {
+    mut d_act := DarwinSigaction { handler: ptr(0).cast<u8>().cast_mut(), mask: u32(0), flags: 0 }
+    mut d_old := DarwinSigaction { handler: ptr(0).cast<u8>().cast_mut(), mask: u32(0), flags: 0 }
+    mut act_p: *const DarwinSigaction = ptr(0).cast<DarwinSigaction>()
+    mut old_p: *mut DarwinSigaction = ptr(0).cast<DarwinSigaction>().cast_mut()
+    if !act.is_null() {
+        d_act.handler = act.handler
+        d_act.mask = u32(act.mask.bit_and(u64(0xffffffff)))
+        d_act.flags = act.flags
+        act_p = addr_of(&d_act)
+    }
+    if !oldact.is_null() {
+        old_p = addr_of(&mut d_old)
+    }
+    rc := c_sigaction(signum, act_p, old_p)
+    if rc == 0 && !oldact.is_null() {
+        oldact.handler = d_old.handler
+        oldact.mask = u64(d_old.mask)
+        oldact.flags = d_old.flags
+        oldact.pad = 0
+    }
+    rc
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_sigaction(signum: i32, act: *const DlibcSigaction, oldact: *mut DlibcSigaction) -> i32 {
+    mut l_act := LinuxSigaction { handler: ptr(0).cast<u8>().cast_mut(), flags: u64(0), restorer: ptr(0).cast<u8>().cast_mut(), mask: u64(0) }
+    mut l_old := LinuxSigaction { handler: ptr(0).cast<u8>().cast_mut(), flags: u64(0), restorer: ptr(0).cast<u8>().cast_mut(), mask: u64(0) }
+    mut act_addr: i64 = 0
+    mut old_addr: i64 = 0
+    if !act.is_null() {
+        l_act.handler = act.handler
+        l_act.flags = u64(act.flags.cast_unsigned())
+        l_act.mask = act.mask
+        act_addr = i64(addr_of(&l_act).addr().cast_signed())
+    }
+    if !oldact.is_null() {
+        old_addr = i64(addr_of(&mut l_old).addr().cast_signed())
+    }
+    r := sys.linux_syscall(LINUX_SYS_RT_SIGACTION, i64(signum), act_addr, old_addr, 8, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return -1
+    }
+    if !oldact.is_null() {
+        oldact.handler = l_old.handler
+        oldact.mask = l_old.mask
+        oldact.flags = i32(l_old.flags.bit_and(u64(0xffffffff)).cast_signed())
+        oldact.pad = 0
+    }
+    0
+}
+
+@cfg(os = "macos")
+pub unsafe fn dlibc_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> i32 {
+    mut d_set: u32 = 0
+    mut d_old: u32 = 0
+    mut set_p: *const u32 = ptr(0).cast<u32>()
+    mut old_p: *mut u32 = ptr(0).cast<u32>().cast_mut()
+    if !set.is_null() {
+        d_set = u32(set.read().bit_and(u64(0xffffffff)))
+        set_p = addr_of(&d_set)
+    }
+    if !oldset.is_null() {
+        old_p = addr_of(&mut d_old)
+    }
+    rc := c_sigprocmask(how, set_p, old_p)
+    if rc == 0 && !oldset.is_null() {
+        oldset.write(u64(d_old))
+    }
+    rc
+}
+
+@cfg(os = "linux")
+pub unsafe fn dlibc_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> i32 {
+    // Linux SIG_BLOCK=0, SIG_UNBLOCK=1, SIG_SETMASK=2; public header uses 1, 2, 3.
+    lhow := how.wrapping_sub(1)
+    r := sys.linux_syscall(
+        LINUX_SYS_RT_SIGPROCMASK,
+        i64(lhow),
+        i64(set.addr().cast_signed()),
+        i64(oldset.addr().cast_signed()),
+        8,
+        0,
+        0,
+    )
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return -1
+    }
+    0
+}

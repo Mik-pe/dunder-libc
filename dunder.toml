@@ -1,0 +1,6 @@
+name = "dunder_libc"
+version = "0.1.0"
+kind = "staticlib"
+root = "src/lib.ddr"
+test_root = "tests/suite.ddr"
+dunder = "2.7"

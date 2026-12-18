@@ -1,0 +1,267 @@
+capability unsafe
+import sys
+
+// Pure Dunder <fenv.h> implementation using hardware control registers
+// via sys.fp_get_control / sys.fp_set_control / sys.fp_get_rounding / sys.fp_set_rounding.
+//
+// Note: Dunder 2.7.4 stdlib's sys.fp_* helpers are not annotated @no_alloc,
+// though they execute directly against FPCR (ARM64) / MXCSR (x86-64) with
+// zero heap allocation. On ARM64, FPCR does not expose sticky FPSR exception
+// flags, so non-zero exception flag operations return -1 (unsupported) and
+// fetestexcept returns 0. On x86-64, MXCSR contains both rounding control
+// and sticky exception flags.
+
+@repr(C)
+pub struct DlibcFenvT {
+    control: u64,
+    status: u64,
+}
+
+// Platform-matching <fenv.h> constants.
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_INVALID: i32 = 0x0001
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_DIVBYZERO: i32 = 0x0002
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_OVERFLOW: i32 = 0x0004
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_UNDERFLOW: i32 = 0x0008
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_INEXACT: i32 = 0x0010
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_ALL_EXCEPT: i32 = 0x009f
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_TONEAREST: i32 = 0x0000_0000
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_UPWARD: i32 = 0x0040_0000
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_DOWNWARD: i32 = 0x0080_0000
+@cfg(all(os = "macos", arch = "arm64"))
+pub const FE_TOWARDZERO: i32 = 0x00c0_0000
+
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_INVALID: i32 = 0x0001
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_DIVBYZERO: i32 = 0x0004
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_OVERFLOW: i32 = 0x0008
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_UNDERFLOW: i32 = 0x0010
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_INEXACT: i32 = 0x0020
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_ALL_EXCEPT: i32 = 0x003d
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_TONEAREST: i32 = 0x0000
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_DOWNWARD: i32 = 0x0400
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_UPWARD: i32 = 0x0800
+@cfg(not(all(os = "macos", arch = "arm64")))
+pub const FE_TOWARDZERO: i32 = 0x0c00
+
+const X86_MXCSR_EXCEPT_MASK: u64 = 0x3f
+
+fn excepts_to_mxcsr(excepts: i32) -> u64 {
+    mut bits: u64 = 0
+    if excepts.bit_and(FE_INVALID) != 0 { bits = bits.bit_or(0x01) }
+    if excepts.bit_and(FE_DIVBYZERO) != 0 { bits = bits.bit_or(0x04) }
+    if excepts.bit_and(FE_OVERFLOW) != 0 { bits = bits.bit_or(0x08) }
+    if excepts.bit_and(FE_UNDERFLOW) != 0 { bits = bits.bit_or(0x10) }
+    if excepts.bit_and(FE_INEXACT) != 0 { bits = bits.bit_or(0x20) }
+    bits
+}
+
+fn mxcsr_to_excepts(mxcsr: u64) -> i32 {
+    mut out: i32 = 0
+    if mxcsr.bit_and(0x01) != 0 { out = out.bit_or(FE_INVALID) }
+    if mxcsr.bit_and(0x04) != 0 { out = out.bit_or(FE_DIVBYZERO) }
+    if mxcsr.bit_and(0x08) != 0 { out = out.bit_or(FE_OVERFLOW) }
+    if mxcsr.bit_and(0x10) != 0 { out = out.bit_or(FE_UNDERFLOW) }
+    if mxcsr.bit_and(0x20) != 0 { out = out.bit_or(FE_INEXACT) }
+    out
+}
+
+@export("dlibc_fegetround")
+pub extern "C" fn dlibc_fegetround() -> i32 {
+    unsafe {
+        match sys.fp_get_rounding() {
+            .NearestEven => FE_TONEAREST,
+            .TowardNegInf => FE_DOWNWARD,
+            .TowardPosInf => FE_UPWARD,
+            .TowardZero => FE_TOWARDZERO,
+        }
+    }
+}
+
+@export("dlibc_fesetround")
+pub extern "C" fn dlibc_fesetround(round: i32) -> i32 {
+    if round == FE_TONEAREST {
+        unsafe { sys.fp_set_rounding(.NearestEven) }
+        return 0
+    }
+    if round == FE_DOWNWARD {
+        unsafe { sys.fp_set_rounding(.TowardNegInf) }
+        return 0
+    }
+    if round == FE_UPWARD {
+        unsafe { sys.fp_set_rounding(.TowardPosInf) }
+        return 0
+    }
+    if round == FE_TOWARDZERO {
+        unsafe { sys.fp_set_rounding(.TowardZero) }
+        return 0
+    }
+    -1
+}
+
+@export("dlibc_feclearexcept")
+pub extern "C" fn dlibc_feclearexcept(excepts: i32) -> i32 {
+    if excepts == 0 {
+        return 0
+    }
+    if excepts.bit_and(FE_ALL_EXCEPT.bit_not()) != 0 {
+        return -1
+    }
+    if target_is("x86_64") {
+        unsafe {
+            mask := excepts_to_mxcsr(excepts).bit_not()
+            sys.fp_set_control(sys.fp_get_control().bit_and(mask))
+        }
+        return 0
+    }
+    // ARM64 FPSR is not exposed by sys.fp_get_control (FPCR only).
+    -1
+}
+
+@export("dlibc_fetestexcept")
+pub extern "C" fn dlibc_fetestexcept(excepts: i32) -> i32 {
+    if excepts == 0 {
+        return 0
+    }
+    if target_is("x86_64") {
+        unsafe {
+            active := mxcsr_to_excepts(sys.fp_get_control().bit_and(X86_MXCSR_EXCEPT_MASK))
+            return active.bit_and(excepts)
+        }
+    }
+    0
+}
+
+@export("dlibc_feraiseexcept")
+pub extern "C" fn dlibc_feraiseexcept(excepts: i32) -> i32 {
+    if excepts == 0 {
+        return 0
+    }
+    if excepts.bit_and(FE_ALL_EXCEPT.bit_not()) != 0 {
+        return -1
+    }
+    if target_is("x86_64") {
+        unsafe {
+            bits := excepts_to_mxcsr(excepts)
+            sys.fp_set_control(sys.fp_get_control().bit_or(bits))
+        }
+        return 0
+    }
+    -1
+}
+
+@export("dlibc_fegetexceptflag")
+pub extern "C" fn dlibc_fegetexceptflag(flagp: *mut u64, excepts: i32) -> i32 {
+    if flagp.addr() == 0 {
+        return -1
+    }
+    if target_is("x86_64") {
+        unsafe {
+            active := dlibc_fetestexcept(excepts)
+            * flagp = u64(active)
+        }
+        return 0
+    }
+    unsafe { * flagp = 0 }
+    if excepts == 0 { 0 } else { -1 }
+}
+
+@export("dlibc_fesetexceptflag")
+pub extern "C" fn dlibc_fesetexceptflag(flagp: *const u64, excepts: i32) -> i32 {
+    if flagp.addr() == 0 {
+        return -1
+    }
+    if excepts == 0 {
+        return 0
+    }
+    if target_is("x86_64") {
+        unsafe {
+            req := i32((* flagp).bit_and(u64(excepts)))
+            clr := excepts_to_mxcsr(excepts).bit_not()
+            set := excepts_to_mxcsr(req)
+            ctrl := sys.fp_get_control().bit_and(clr).bit_or(set)
+            sys.fp_set_control(ctrl)
+        }
+        return 0
+    }
+    -1
+}
+
+@export("dlibc_fegetenv")
+pub extern "C" fn dlibc_fegetenv(envp: *mut DlibcFenvT) -> i32 {
+    if envp.addr() == 0 {
+        return -1
+    }
+    unsafe {
+        ctrl := sys.fp_get_control()
+        status: u64 = if target_is("x86_64") { ctrl.bit_and(X86_MXCSR_EXCEPT_MASK) } else { 0 }
+        * envp = DlibcFenvT { control: ctrl, status }
+    }
+    0
+}
+
+@export("dlibc_fesetenv")
+pub extern "C" fn dlibc_fesetenv(envp: *const DlibcFenvT) -> i32 {
+    if envp.addr() == 0 {
+        return -1
+    }
+    unsafe {
+        env := * envp
+        sys.fp_set_control(env.control)
+    }
+    0
+}
+
+@export("dlibc_feholdexcept")
+pub extern "C" fn dlibc_feholdexcept(envp: *mut DlibcFenvT) -> i32 {
+    if envp.addr() == 0 {
+        return -1
+    }
+    unsafe {
+        ctrl := sys.fp_get_control()
+        if target_is("x86_64") {
+            * envp = DlibcFenvT { control: ctrl, status: ctrl.bit_and(X86_MXCSR_EXCEPT_MASK) }
+            // Clear sticky flags and mask all FP exceptions (MXCSR bits 12..7).
+            non_stop := ctrl.bit_and(X86_MXCSR_EXCEPT_MASK.bit_not()).bit_or(0x1f80)
+            sys.fp_set_control(non_stop)
+            return 0
+        }
+        * envp = DlibcFenvT { control: ctrl, status: 0 }
+        // On ARM64, mask trap enable bits (FPCR bits 15, 12..8).
+        arm64_trap_mask := u64(0x9f00).bit_not()
+        sys.fp_set_control(ctrl.bit_and(arm64_trap_mask))
+    }
+    0
+}
+
+@export("dlibc_feupdateenv")
+pub extern "C" fn dlibc_feupdateenv(envp: *const DlibcFenvT) -> i32 {
+    if envp.addr() == 0 {
+        return -1
+    }
+    saved := dlibc_fetestexcept(FE_ALL_EXCEPT)
+    rc := dlibc_fesetenv(envp)
+    if rc != 0 {
+        return rc
+    }
+    if saved != 0 {
+        return dlibc_feraiseexcept(saved)
+    }
+    0
+}

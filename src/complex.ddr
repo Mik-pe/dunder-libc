@@ -1,0 +1,606 @@
+capability unsafe
+import .math
+
+// Pure Dunder C99/C11 <complex.h> implementation for dunder-libc.
+// Zero host libm imports, zero heap allocation.
+//
+// Implementation note: internal helpers use Dunder's native ABI (`fn c_*`)
+// and `@export("dlibc_*") pub extern "C" fn` wrappers delegate to them.
+// (Dunder 2.7.4 has a bug when Dunder code directly calls an `extern "C" fn`
+// returning a 16-byte `{f64, f64}` HFA struct; C callers using the exported
+// C ABI work cleanly.)
+
+@repr(C)
+pub struct DlibcComplex {
+    re: f64,
+    im: f64,
+}
+
+@repr(C)
+pub struct DlibcComplexf {
+    re: f32,
+    im: f32,
+}
+
+const PI: f64 = 3.14159265358979323846
+const PIO2: f64 = 1.57079632679489661923
+const F64_INF_BITS: u64 = 0x7ff0_0000_0000_0000
+const F32_INF_BITS: u32 = 0x7f80_0000
+
+@no_alloc
+fn c_inf(neg: bool) -> f64 {
+    if neg {
+        f64.from_u64_bits(0xfff0_0000_0000_0000)
+    } else {
+        f64.from_u64_bits(F64_INF_BITS)
+    }
+}
+
+@no_alloc
+fn cf_inf(neg: bool) -> f32 {
+    if neg {
+        f32.from_u32_bits(0xff80_0000)
+    } else {
+        f32.from_u32_bits(F32_INF_BITS)
+    }
+}
+
+@no_alloc
+fn from_f64(z: DlibcComplex) -> DlibcComplexf {
+    DlibcComplexf { re: f32(z.re), im: f32(z.im) }
+}
+
+@no_alloc
+fn to_f64(z: DlibcComplexf) -> DlibcComplex {
+    DlibcComplex { re: f64(z.re), im: f64(z.im) }
+}
+
+// =========================================================================
+// Internal native-ABI complex implementations (double precision)
+// =========================================================================
+
+@no_alloc
+pub fn c_creal(z: DlibcComplex) -> f64 { z.re }
+
+@no_alloc
+pub fn c_cimag(z: DlibcComplex) -> f64 { z.im }
+
+@no_alloc
+pub fn c_conj(z: DlibcComplex) -> DlibcComplex {
+    DlibcComplex { re: z.re, im: -z.im }
+}
+
+@no_alloc
+pub fn c_cabs(z: DlibcComplex) -> f64 {
+    math.dlibc_hypot(z.re, z.im)
+}
+
+@no_alloc
+pub fn c_carg(z: DlibcComplex) -> f64 {
+    math.dlibc_atan2(z.im, z.re)
+}
+
+@no_alloc
+pub fn c_cproj(z: DlibcComplex) -> DlibcComplex {
+    if math.dlibc_isinf(z.re) != 0 || math.dlibc_isinf(z.im) != 0 {
+        return DlibcComplex {
+            re: c_inf(false),
+            im: math.dlibc_copysign(0.0, z.im),
+        }
+    }
+    z
+}
+
+@no_alloc
+pub fn c_csqrt(z: DlibcComplex) -> DlibcComplex {
+    x := z.re
+    y := z.im
+    if math.dlibc_isinf(y) != 0 {
+        return DlibcComplex { re: c_inf(false), im: y }
+    }
+    if math.dlibc_isinf(x) != 0 {
+        if x < 0.0 {
+            re := if math.dlibc_isnan(y) != 0 { y } else { 0.0 }
+            return DlibcComplex { re, im: math.dlibc_copysign(c_inf(false), y) }
+        }
+        return DlibcComplex {
+            re: x,
+            im: math.dlibc_copysign(if math.dlibc_isnan(y) != 0 { y } else { 0.0 }, y),
+        }
+    }
+    if math.dlibc_isnan(x) != 0 || math.dlibc_isnan(y) != 0 {
+        nan_v := x + y
+        return DlibcComplex { re: nan_v, im: nan_v }
+    }
+    if x == 0.0 && y == 0.0 {
+        return DlibcComplex { re: 0.0, im: y }
+    }
+    ax := math.dlibc_fabs(x)
+    ay := math.dlibc_fabs(y)
+    r := math.dlibc_hypot(ax, ay)
+    t := (0.5 * r + 0.5 * ax).sqrt()
+    if x >= 0.0 {
+        return DlibcComplex { re: t, im: y / (2.0 * t) }
+    }
+    DlibcComplex { re: ay / (2.0 * t), im: math.dlibc_copysign(t, y) }
+}
+
+@no_alloc
+pub fn c_cexp(z: DlibcComplex) -> DlibcComplex {
+    x := z.re
+    y := z.im
+    if y == 0.0 {
+        return DlibcComplex { re: math.dlibc_exp(x), im: y }
+    }
+    if math.dlibc_isinf(x) != 0 {
+        if math.dlibc_isfinite(y) == 0 {
+            if x < 0.0 {
+                return DlibcComplex { re: 0.0, im: math.dlibc_copysign(0.0, y) }
+            }
+            return DlibcComplex { re: c_inf(false), im: y - y }
+        }
+        if x < 0.0 {
+            return DlibcComplex {
+                re: math.dlibc_copysign(0.0, math.dlibc_cos(y)),
+                im: math.dlibc_copysign(0.0, math.dlibc_sin(y)),
+            }
+        }
+        return DlibcComplex {
+            re: c_inf(false) * math.dlibc_cos(y),
+            im: c_inf(false) * math.dlibc_sin(y),
+        }
+    }
+    if math.dlibc_isnan(x) != 0 {
+        return DlibcComplex { re: x, im: x }
+    }
+    mut sy: f64 = 0.0
+    mut cy: f64 = 0.0
+    unsafe { math.dlibc_sincos(y, addr_of(&mut sy), addr_of(&mut cy)) }
+    if x > 709.78271289338397 {
+        ex := math.dlibc_exp(x - 10.0)
+        scale := 22026.465794806718
+        return DlibcComplex { re: (ex * cy) * scale, im: (ex * sy) * scale }
+    }
+    ex := math.dlibc_exp(x)
+    DlibcComplex { re: ex * cy, im: ex * sy }
+}
+
+@no_alloc
+pub fn c_clog(z: DlibcComplex) -> DlibcComplex {
+    DlibcComplex {
+        re: math.dlibc_log(math.dlibc_hypot(z.re, z.im)),
+        im: math.dlibc_atan2(z.im, z.re),
+    }
+}
+
+@no_alloc
+pub fn c_cpow(x: DlibcComplex, y: DlibcComplex) -> DlibcComplex {
+    if x.re == 0.0 && x.im == 0.0 && y.re == 0.0 && y.im == 0.0 {
+        return DlibcComplex { re: 1.0, im: 0.0 }
+    }
+    l := c_clog(x)
+    p := DlibcComplex {
+        re: y.re * l.re - y.im * l.im,
+        im: y.re * l.im + y.im * l.re,
+    }
+    c_cexp(p)
+}
+
+@no_alloc
+pub fn c_csinh(z: DlibcComplex) -> DlibcComplex {
+    x := z.re
+    y := z.im
+    if math.dlibc_isfinite(x) == 0 && math.dlibc_isfinite(y) == 0 {
+        if math.dlibc_isinf(x) != 0 {
+            return DlibcComplex { re: x, im: y - y }
+        }
+        return DlibcComplex { re: x + y, im: x + y }
+    }
+    if x == 0.0 && math.dlibc_isfinite(y) == 0 {
+        return DlibcComplex { re: x, im: y - y }
+    }
+    if y == 0.0 {
+        return DlibcComplex { re: math.dlibc_sinh(x), im: y }
+    }
+    mut sy: f64 = 0.0
+    mut cy: f64 = 0.0
+    unsafe { math.dlibc_sincos(y, addr_of(&mut sy), addr_of(&mut cy)) }
+    DlibcComplex {
+        re: math.dlibc_sinh(x) * cy,
+        im: math.dlibc_cosh(x) * sy,
+    }
+}
+
+@no_alloc
+pub fn c_ccosh(z: DlibcComplex) -> DlibcComplex {
+    x := z.re
+    y := z.im
+    if math.dlibc_isfinite(x) == 0 && math.dlibc_isfinite(y) == 0 {
+        if math.dlibc_isinf(x) != 0 {
+            return DlibcComplex { re: c_inf(false), im: y - y }
+        }
+        return DlibcComplex { re: x + y, im: x + y }
+    }
+    if x == 0.0 && math.dlibc_isfinite(y) == 0 {
+        return DlibcComplex { re: y - y, im: x }
+    }
+    if y == 0.0 {
+        return DlibcComplex { re: math.dlibc_cosh(x), im: math.dlibc_copysign(0.0, x * y) }
+    }
+    mut sy: f64 = 0.0
+    mut cy: f64 = 0.0
+    unsafe { math.dlibc_sincos(y, addr_of(&mut sy), addr_of(&mut cy)) }
+    DlibcComplex {
+        re: math.dlibc_cosh(x) * cy,
+        im: math.dlibc_sinh(x) * sy,
+    }
+}
+
+@no_alloc
+pub fn c_ctanh(z: DlibcComplex) -> DlibcComplex {
+    x := z.re
+    y := z.im
+    if math.dlibc_isinf(x) != 0 {
+        return DlibcComplex {
+            re: math.dlibc_copysign(1.0, x),
+            im: math.dlibc_copysign(0.0, math.dlibc_sin(2.0 * y)),
+        }
+    }
+    if math.dlibc_fabs(x) > 20.0 {
+        return DlibcComplex {
+            re: math.dlibc_copysign(1.0, x),
+            im: 4.0 * math.dlibc_exp(-2.0 * math.dlibc_fabs(x)) * math.dlibc_sin(y) * math.dlibc_cos(y),
+        }
+    }
+    mut s2y: f64 = 0.0
+    mut c2y: f64 = 0.0
+    unsafe { math.dlibc_sincos(2.0 * y, addr_of(&mut s2y), addr_of(&mut c2y)) }
+    denom := math.dlibc_cosh(2.0 * x) + c2y
+    if denom == 0.0 {
+        return DlibcComplex { re: 0.0, im: c_inf(s2y < 0.0) }
+    }
+    DlibcComplex {
+        re: math.dlibc_sinh(2.0 * x) / denom,
+        im: s2y / denom,
+    }
+}
+
+@no_alloc
+pub fn c_csin(z: DlibcComplex) -> DlibcComplex {
+    s := c_csinh(DlibcComplex { re: -z.im, im: z.re })
+    DlibcComplex { re: s.im, im: -s.re }
+}
+
+@no_alloc
+pub fn c_ccos(z: DlibcComplex) -> DlibcComplex {
+    c_ccosh(DlibcComplex { re: -z.im, im: z.re })
+}
+
+@no_alloc
+pub fn c_ctan(z: DlibcComplex) -> DlibcComplex {
+    t := c_ctanh(DlibcComplex { re: -z.im, im: z.re })
+    DlibcComplex { re: t.im, im: -t.re }
+}
+
+@no_alloc
+pub fn c_casinh(z: DlibcComplex) -> DlibcComplex {
+    if math.dlibc_fabs(z.re) > 1.0e150 || math.dlibc_fabs(z.im) > 1.0e150 {
+        l := c_clog(DlibcComplex { re: math.dlibc_fabs(z.re), im: math.dlibc_fabs(z.im) })
+        return DlibcComplex {
+            re: math.dlibc_copysign(l.re + 0.6931471805599453, z.re),
+            im: math.dlibc_copysign(l.im, z.im),
+        }
+    }
+    neg_re := math.dlibc_signbit(z.re) != 0
+    az := DlibcComplex { re: math.dlibc_fabs(z.re), im: z.im }
+    zz := DlibcComplex {
+        re: az.re * az.re - az.im * az.im + 1.0,
+        im: 2.0 * az.re * az.im,
+    }
+    s := c_csqrt(zz)
+    w := c_clog(DlibcComplex { re: az.re + s.re, im: az.im + s.im })
+    if neg_re {
+        return DlibcComplex { re: -w.re, im: w.im }
+    }
+    w
+}
+
+@no_alloc
+pub fn c_cacosh(z: DlibcComplex) -> DlibcComplex {
+    if math.dlibc_isnan(z.re) != 0 || math.dlibc_isnan(z.im) != 0 {
+        nan_v := z.re + z.im
+        return DlibcComplex { re: nan_v, im: nan_v }
+    }
+    if math.dlibc_isinf(z.re) != 0 || math.dlibc_isinf(z.im) != 0 {
+        return DlibcComplex {
+            re: c_inf(false),
+            im: math.dlibc_copysign(
+                if math.dlibc_isinf(z.im) != 0 {
+                    0.5 * PIO2
+                } else if z.re < 0.0 {
+                    PI
+                } else {
+                    0.0
+                },
+                z.im,
+            ),
+        }
+    }
+    a := c_csqrt(DlibcComplex { re: z.re + 1.0, im: z.im })
+    b := c_csqrt(DlibcComplex { re: z.re - 1.0, im: z.im })
+    l := c_clog(DlibcComplex { re: a.re + b.re, im: a.im + b.im })
+    DlibcComplex {
+        re: math.dlibc_fabs(2.0 * (l.re - 0.34657359027997264)),
+        im: math.dlibc_copysign(math.dlibc_fabs(2.0 * l.im), z.im),
+    }
+}
+
+@no_alloc
+pub fn c_catanh(z: DlibcComplex) -> DlibcComplex {
+    x := z.re
+    y := z.im
+    if y == 0.0 && math.dlibc_fabs(x) == 1.0 {
+        return DlibcComplex { re: c_inf(x < 0.0), im: y }
+    }
+    ax := math.dlibc_fabs(x)
+    if ax > 1.0e150 || math.dlibc_fabs(y) > 1.0e150 {
+        return DlibcComplex {
+            re: 0.0,
+            im: math.dlibc_copysign(PIO2, y),
+        }
+    }
+    re := 0.25 * math.dlibc_log1p(4.0 * x / ((1.0 - x) * (1.0 - x) + y * y))
+    im := 0.5 * math.dlibc_atan2(2.0 * y, 1.0 - x * x - y * y)
+    DlibcComplex { re, im }
+}
+
+@no_alloc
+pub fn c_casin(z: DlibcComplex) -> DlibcComplex {
+    w := c_casinh(DlibcComplex { re: -z.im, im: z.re })
+    DlibcComplex { re: w.im, im: -w.re }
+}
+
+@no_alloc
+pub fn c_cacos(z: DlibcComplex) -> DlibcComplex {
+    w := c_casin(z)
+    DlibcComplex { re: PIO2 - w.re, im: -w.im }
+}
+
+@no_alloc
+pub fn c_catan(z: DlibcComplex) -> DlibcComplex {
+    w := c_catanh(DlibcComplex { re: -z.im, im: z.re })
+    DlibcComplex { re: w.im, im: -w.re }
+}
+
+// =========================================================================
+// Exported C-ABI double-precision complex functions (22)
+// =========================================================================
+
+@no_alloc
+@export("dlibc_creal")
+pub extern "C" fn dlibc_creal(z: DlibcComplex) -> f64 { c_creal(z) }
+
+@no_alloc
+@export("dlibc_cimag")
+pub extern "C" fn dlibc_cimag(z: DlibcComplex) -> f64 { c_cimag(z) }
+
+@no_alloc
+@export("dlibc_conj")
+pub extern "C" fn dlibc_conj(z: DlibcComplex) -> DlibcComplex { c_conj(z) }
+
+@no_alloc
+@export("dlibc_cabs")
+pub extern "C" fn dlibc_cabs(z: DlibcComplex) -> f64 { c_cabs(z) }
+
+@no_alloc
+@export("dlibc_carg")
+pub extern "C" fn dlibc_carg(z: DlibcComplex) -> f64 { c_carg(z) }
+
+@no_alloc
+@export("dlibc_cproj")
+pub extern "C" fn dlibc_cproj(z: DlibcComplex) -> DlibcComplex { c_cproj(z) }
+
+@no_alloc
+@export("dlibc_csqrt")
+pub extern "C" fn dlibc_csqrt(z: DlibcComplex) -> DlibcComplex { c_csqrt(z) }
+
+@no_alloc
+@export("dlibc_cexp")
+pub extern "C" fn dlibc_cexp(z: DlibcComplex) -> DlibcComplex { c_cexp(z) }
+
+@no_alloc
+@export("dlibc_clog")
+pub extern "C" fn dlibc_clog(z: DlibcComplex) -> DlibcComplex { c_clog(z) }
+
+@no_alloc
+@export("dlibc_cpow")
+pub extern "C" fn dlibc_cpow(x: DlibcComplex, y: DlibcComplex) -> DlibcComplex { c_cpow(x, y) }
+
+@no_alloc
+@export("dlibc_csin")
+pub extern "C" fn dlibc_csin(z: DlibcComplex) -> DlibcComplex { c_csin(z) }
+
+@no_alloc
+@export("dlibc_ccos")
+pub extern "C" fn dlibc_ccos(z: DlibcComplex) -> DlibcComplex { c_ccos(z) }
+
+@no_alloc
+@export("dlibc_ctan")
+pub extern "C" fn dlibc_ctan(z: DlibcComplex) -> DlibcComplex { c_ctan(z) }
+
+@no_alloc
+@export("dlibc_csinh")
+pub extern "C" fn dlibc_csinh(z: DlibcComplex) -> DlibcComplex { c_csinh(z) }
+
+@no_alloc
+@export("dlibc_ccosh")
+pub extern "C" fn dlibc_ccosh(z: DlibcComplex) -> DlibcComplex { c_ccosh(z) }
+
+@no_alloc
+@export("dlibc_ctanh")
+pub extern "C" fn dlibc_ctanh(z: DlibcComplex) -> DlibcComplex { c_ctanh(z) }
+
+@no_alloc
+@export("dlibc_casin")
+pub extern "C" fn dlibc_casin(z: DlibcComplex) -> DlibcComplex { c_casin(z) }
+
+@no_alloc
+@export("dlibc_cacos")
+pub extern "C" fn dlibc_cacos(z: DlibcComplex) -> DlibcComplex { c_cacos(z) }
+
+@no_alloc
+@export("dlibc_catan")
+pub extern "C" fn dlibc_catan(z: DlibcComplex) -> DlibcComplex { c_catan(z) }
+
+@no_alloc
+@export("dlibc_casinh")
+pub extern "C" fn dlibc_casinh(z: DlibcComplex) -> DlibcComplex { c_casinh(z) }
+
+@no_alloc
+@export("dlibc_cacosh")
+pub extern "C" fn dlibc_cacosh(z: DlibcComplex) -> DlibcComplex { c_cacosh(z) }
+
+@no_alloc
+@export("dlibc_catanh")
+pub extern "C" fn dlibc_catanh(z: DlibcComplex) -> DlibcComplex { c_catanh(z) }
+
+// =========================================================================
+// Exported C-ABI single-precision complex functions (22)
+// =========================================================================
+
+@no_alloc
+pub fn c_cabsf(z: DlibcComplexf) -> f32 { math.dlibc_hypotf(z.re, z.im) }
+
+@no_alloc
+@export("dlibc_crealf")
+pub extern "C" fn dlibc_crealf(z: DlibcComplexf) -> f32 { z.re }
+
+@no_alloc
+@export("dlibc_cimagf")
+pub extern "C" fn dlibc_cimagf(z: DlibcComplexf) -> f32 { z.im }
+
+@no_alloc
+@export("dlibc_conjf")
+pub extern "C" fn dlibc_conjf(z: DlibcComplexf) -> DlibcComplexf {
+    DlibcComplexf { re: z.re, im: -z.im }
+}
+
+@no_alloc
+@export("dlibc_cabsf")
+pub extern "C" fn dlibc_cabsf(z: DlibcComplexf) -> f32 {
+    c_cabsf(z)
+}
+
+@no_alloc
+@export("dlibc_cargf")
+pub extern "C" fn dlibc_cargf(z: DlibcComplexf) -> f32 {
+    math.dlibc_atan2f(z.im, z.re)
+}
+
+@no_alloc
+@export("dlibc_cprojf")
+pub extern "C" fn dlibc_cprojf(z: DlibcComplexf) -> DlibcComplexf {
+    if math.dlibc_isinff(z.re) != 0 || math.dlibc_isinff(z.im) != 0 {
+        return DlibcComplexf {
+            re: cf_inf(false),
+            im: math.dlibc_copysignf(f32(0.0), z.im),
+        }
+    }
+    z
+}
+
+@no_alloc
+@export("dlibc_csqrtf")
+pub extern "C" fn dlibc_csqrtf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_csqrt(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_cexpf")
+pub extern "C" fn dlibc_cexpf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_cexp(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_clogf")
+pub extern "C" fn dlibc_clogf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_clog(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_cpowf")
+pub extern "C" fn dlibc_cpowf(x: DlibcComplexf, y: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_cpow(to_f64(x), to_f64(y)))
+}
+
+@no_alloc
+@export("dlibc_csinf")
+pub extern "C" fn dlibc_csinf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_csin(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_ccosf")
+pub extern "C" fn dlibc_ccosf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_ccos(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_ctanf")
+pub extern "C" fn dlibc_ctanf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_ctan(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_csinhf")
+pub extern "C" fn dlibc_csinhf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_csinh(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_ccoshf")
+pub extern "C" fn dlibc_ccoshf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_ccosh(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_ctanhf")
+pub extern "C" fn dlibc_ctanhf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_ctanh(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_casinf")
+pub extern "C" fn dlibc_casinf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_casin(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_cacosf")
+pub extern "C" fn dlibc_cacosf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_cacos(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_catanf")
+pub extern "C" fn dlibc_catanf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_catan(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_casinhf")
+pub extern "C" fn dlibc_casinhf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_casinh(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_cacoshf")
+pub extern "C" fn dlibc_cacoshf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_cacosh(to_f64(z)))
+}
+
+@no_alloc
+@export("dlibc_catanhf")
+pub extern "C" fn dlibc_catanhf(z: DlibcComplexf) -> DlibcComplexf {
+    from_f64(c_catanh(to_f64(z)))
+}

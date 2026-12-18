@@ -1,0 +1,2155 @@
+capability unsafe
+
+import std.ffi as ffi
+import sys
+import .alloc as alloc
+import .errno as err
+import .os.mod as os
+import .types as ty
+
+// Standard C stdlib implementation: numeric parsing (strtol/strtod/hexfloat/ERANGE),
+// integer math, PRNG, introsort qsort/bsearch, strdup, atexit/exit/abort/system,
+// environment management, mkstemp/mkdtemp, and realpath.
+// Zero Dunder heap allocation everywhere.
+
+const I64_MAX_U: u64 = 0x7fffffffffffffff
+const I64_MIN_MAG_U: u64 = 0x8000000000000000
+const U64_MAX_U: u64 = 0xffffffffffffffff
+const USIZE_MAX: usize = 0xffffffffffffffff
+const F64_EXP_MASK: u64 = 0x7ff0000000000000
+const F64_FRAC_MASK: u64 = 0x000fffffffffffff
+const F64_INF_BITS: u64 = 0x7ff0000000000000
+const F64_QNAN_BITS: u64 = 0x7ff8000000000000
+const F32_EXP_MASK: u32 = 0x7f800000
+const F32_FRAC_MASK: u32 = 0x007fffff
+const F32_INF_BITS: u32 = 0x7f800000
+const F32_QNAN_BITS: u32 = 0x7fc00000
+const MAX_ATEXIT: i32 = 64
+
+pub type DlibcCmpFn = extern "C" fn(a: *const u8, b: *const u8) -> i32
+pub type DlibcCmpRFn = extern "C" fn(a: *const u8, b: *const u8, arg: *mut u8) -> i32
+pub type DlibcAtexitFn = extern "C" fn()
+
+// ============================================================================
+// Global state (PRNG, atexit hooks, managed environment)
+// ============================================================================
+
+// Stored XOR 1 so zero-initialized static starts as POSIX default seed 1.
+static mut RAND_STATE: u32 = 0
+static mut EXIT_LOCK: u32 = 0
+static mut ATEXIT_COUNT: i32 = 0
+static mut ATEXIT_FNS: [Option<DlibcAtexitFn>; 64] = [.None; 64]
+static mut QUICK_EXIT_COUNT: i32 = 0
+static mut QUICK_EXIT_FNS: [Option<DlibcAtexitFn>; 64] = [.None; 64]
+static mut EXIT_FLUSH_FN: Option<DlibcAtexitFn> = .None
+
+static mut ENV_LOCK: u32 = 0
+static mut ENV_INIT: bool = false
+static mut ENV_PTRS: *mut *mut u8 = ffi.null_mut<*mut u8>()
+static mut ENV_OWNED: *mut u8 = ffi.null_mut<u8>()
+static mut ENV_LEN: usize = 0
+static mut ENV_CAP: usize = 0
+
+unsafe fn spin_lock(lock_ptr: *mut u32) {
+    lp := ptr(lock_ptr.addr())
+    mut spins: i32 = 0
+    while sys.atomic_cas_u32(lp, u32(0), u32(1)) != u32(0) {
+        spins = spins.wrapping_add(1)
+        if spins >= 64 {
+            _ := os.os_yield()
+            spins = 0
+        }
+    }
+    sys.atomic_fence()
+}
+
+unsafe fn spin_unlock(lock_ptr: *mut u32) {
+    sys.atomic_fence()
+    sys.atomic_store_u32(ptr(lock_ptr.addr()), u32(0))
+}
+
+// ============================================================================
+// Local byte helpers (self-contained; no dependency on string.ddr)
+// ============================================================================
+
+@no_alloc
+unsafe fn local_strlen(s: *const u8) -> usize {
+    if s.is_null() {
+        return usize(0)
+    }
+    mut n: usize = 0
+    while s.byte_add(n).read() != u8(0) {
+        n = n.wrapping_add(usize(1))
+    }
+    n
+}
+
+unsafe fn local_memcpy(dst: *mut u8, src: *const u8, n: usize) {
+    if n == usize(0) || dst.addr() == src.addr() {
+        return
+    }
+    sys.memory_copy(ptr(dst.addr()), ptr(src.addr()), n)
+}
+
+@no_alloc
+fn is_ascii_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == u8(11) || c == u8(12)
+}
+
+@no_alloc
+fn to_lower_ascii(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        return c.wrapping_add(u8(32))
+    }
+    c
+}
+
+@no_alloc
+fn digit_val(c: u8) -> i32 {
+    if c >= b'0' && c <= b'9' {
+        return i32(c.wrapping_sub(b'0'))
+    }
+    if c >= b'a' && c <= b'z' {
+        return i32(c.wrapping_sub(b'a')).wrapping_add(10)
+    }
+    if c >= b'A' && c <= b'Z' {
+        return i32(c.wrapping_sub(b'A')).wrapping_add(10)
+    }
+    -1
+}
+
+@no_alloc
+unsafe fn match_ci_prefix(s: *const u8, lit: *const u8, n: usize) -> bool {
+    mut i: usize = 0
+    while i < n {
+        if to_lower_ascii(s.byte_add(i).read()) != to_lower_ascii(lit.byte_add(i).read()) {
+            return false
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    true
+}
+
+// ============================================================================
+// Integer parsing: strtol / strtoul / strtoll / strtoull / atoi / atol / atoll
+// ============================================================================
+
+@repr(C)
+struct ParsedInt {
+    val: u64,
+    neg: bool,
+    any_digit: bool,
+    overflow: bool,
+    end: *const u8,
+}
+
+@no_alloc
+unsafe fn parse_int_core(nptr: *const u8, base_in: i32) -> ParsedInt {
+    if nptr.is_null() {
+        return ParsedInt { val: u64(0), neg: false, any_digit: false, overflow: false, end: nptr }
+    }
+    mut p := nptr
+    while is_ascii_space(p.read()) {
+        p = p.byte_add(usize(1))
+    }
+    mut neg := false
+    first := p.read()
+    if first == b'-' {
+        neg = true
+        p = p.byte_add(usize(1))
+    } else if first == b'+' {
+        p = p.byte_add(usize(1))
+    }
+
+    mut base := base_in
+    if base != 0 && (base < 2 || base > 36) {
+        return ParsedInt { val: u64(0), neg: neg, any_digit: false, overflow: false, end: nptr }
+    }
+
+    mut consumed_prefix := false
+    c0 := p.read()
+    c1 := if c0 != u8(0) { p.byte_add(usize(1)).read() } else { u8(0) }
+    if (base == 0 || base == 16) && c0 == b'0' && (c1 == b'x' || c1 == b'X') {
+        c2 := p.byte_add(usize(2)).read()
+        d2 := digit_val(c2)
+        if d2 >= 0 && d2 < 16 {
+            p = p.byte_add(usize(2))
+            base = 16
+            consumed_prefix = true
+        }
+    }
+    if base == 0 {
+        if c0 == b'0' {
+            base = 8
+        } else {
+            base = 10
+        }
+    }
+
+    ubase := u64(base)
+    cutoff := U64_MAX_U / ubase
+    cutlim := U64_MAX_U % ubase
+
+    mut acc: u64 = 0
+    mut any := false
+    mut overflow := false
+    while true {
+        d := digit_val(p.read())
+        if d < 0 || d >= base {
+            break
+        }
+        any = true
+        ud := u64(d)
+        if overflow || acc > cutoff || (acc == cutoff && ud > cutlim) {
+            overflow = true
+        } else {
+            acc = acc.wrapping_mul(ubase).wrapping_add(ud)
+        }
+        p = p.byte_add(usize(1))
+    }
+
+    if !any && !consumed_prefix {
+        return ParsedInt { val: u64(0), neg: neg, any_digit: false, overflow: false, end: nptr }
+    }
+    ParsedInt { val: acc, neg: neg, any_digit: true, overflow: overflow, end: p }
+}
+
+@export("dlibc_strtoull")
+pub extern "C" fn dlibc_strtoull(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> u64 {
+    unsafe {
+        if base != 0 && (base < 2 || base > 36) {
+            if !endptr.is_null() {
+                endptr.write(nptr.cast_mut())
+            }
+            err.dlibc_set_errno(ty.EINVAL)
+            return u64(0)
+        }
+        r := parse_int_core(nptr, base)
+        if !endptr.is_null() {
+            endptr.write(r.end.cast_mut())
+        }
+        if !r.any_digit {
+            return u64(0)
+        }
+        if r.overflow {
+            err.dlibc_set_errno(ty.ERANGE)
+            return U64_MAX_U
+        }
+        if r.neg {
+            return u64(0).wrapping_sub(r.val)
+        }
+        r.val
+    }
+}
+
+@export("dlibc_strtoul")
+pub extern "C" fn dlibc_strtoul(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> u64 {
+    dlibc_strtoull(nptr, endptr, base)
+}
+
+@export("dlibc_strtoumax")
+pub extern "C" fn dlibc_strtoumax(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> u64 {
+    dlibc_strtoull(nptr, endptr, base)
+}
+
+@export("dlibc_strtoll")
+pub extern "C" fn dlibc_strtoll(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> i64 {
+    unsafe {
+        if base != 0 && (base < 2 || base > 36) {
+            if !endptr.is_null() {
+                endptr.write(nptr.cast_mut())
+            }
+            err.dlibc_set_errno(ty.EINVAL)
+            return i64(0)
+        }
+        r := parse_int_core(nptr, base)
+        if !endptr.is_null() {
+            endptr.write(r.end.cast_mut())
+        }
+        if !r.any_digit {
+            return i64(0)
+        }
+        if r.neg {
+            if r.overflow || r.val > I64_MIN_MAG_U {
+                err.dlibc_set_errno(ty.ERANGE)
+                return I64_MIN_MAG_U.cast_signed()
+            }
+            if r.val == I64_MIN_MAG_U {
+                return I64_MIN_MAG_U.cast_signed()
+            }
+            return u64(0).wrapping_sub(r.val).cast_signed()
+        }
+        if r.overflow || r.val > I64_MAX_U {
+            err.dlibc_set_errno(ty.ERANGE)
+            return I64_MAX_U.cast_signed()
+        }
+        r.val.cast_signed()
+    }
+}
+
+@export("dlibc_strtol")
+pub extern "C" fn dlibc_strtol(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> i64 {
+    dlibc_strtoll(nptr, endptr, base)
+}
+
+@export("dlibc_strtoimax")
+pub extern "C" fn dlibc_strtoimax(nptr: *const u8, endptr: *mut *mut u8, base: i32) -> i64 {
+    dlibc_strtoll(nptr, endptr, base)
+}
+
+@export("dlibc_atoll")
+pub extern "C" fn dlibc_atoll(nptr: *const u8) -> i64 {
+    dlibc_strtoll(nptr, ffi.null_mut<*mut u8>(), 10)
+}
+
+@export("dlibc_atol")
+pub extern "C" fn dlibc_atol(nptr: *const u8) -> i64 {
+    dlibc_strtol(nptr, ffi.null_mut<*mut u8>(), 10)
+}
+
+@export("dlibc_atoi")
+pub extern "C" fn dlibc_atoi(nptr: *const u8) -> i32 {
+    v := dlibc_strtol(nptr, ffi.null_mut<*mut u8>(), 10)
+    i32(v.cast_unsigned().bit_and(u64(0xffffffff)).cast_signed())
+}
+
+// ============================================================================
+// Exact multi-precision BigUint (up to 4096 bits) for correctly rounded strtod/strtof
+// ============================================================================
+
+struct BigUint {
+    words: [u32; 128],
+    len: i32,
+}
+
+@no_alloc
+fn bu_zero() -> BigUint {
+    BigUint { words: [u32(0); 128], len: 0 }
+}
+
+@no_alloc
+fn bu_from_u64(v: u64) -> BigUint {
+    mut b := bu_zero()
+    if v == u64(0) {
+        return b
+    }
+    b.words[0] = u32(v.bit_and(u64(0xffffffff)))
+    hi := u32(v.shr(32))
+    if hi != u32(0) {
+        b.words[1] = hi
+        b.len = 2
+    } else {
+        b.len = 1
+    }
+    b
+}
+
+@no_alloc
+fn bu_trim(b: &mut BigUint) {
+    while b.len > 0 && b.words[b.len - 1] == u32(0) {
+        b.len = b.len.wrapping_sub(1)
+    }
+}
+
+@no_alloc
+fn bu_mul_small(b: &mut BigUint, m: u32) {
+    if b.len == 0 || m == u32(0) {
+        b.len = 0
+        return
+    }
+    if m == u32(1) {
+        return
+    }
+    mut carry: u64 = 0
+    mut i: i32 = 0
+    while i < b.len {
+        prod := u64(b.words[i]).wrapping_mul(u64(m)).wrapping_add(carry)
+        b.words[i] = u32(prod.bit_and(u64(0xffffffff)))
+        carry = prod.shr(32)
+        i = i.wrapping_add(1)
+    }
+    if carry != u64(0) && b.len < 128 {
+        b.words[b.len] = u32(carry)
+        b.len = b.len.wrapping_add(1)
+    }
+}
+
+@no_alloc
+fn bu_add_small(b: &mut BigUint, a: u32) {
+    mut carry: u64 = u64(a)
+    mut i: i32 = 0
+    while i < b.len && carry != u64(0) {
+        sum := u64(b.words[i]).wrapping_add(carry)
+        b.words[i] = u32(sum.bit_and(u64(0xffffffff)))
+        carry = sum.shr(32)
+        i = i.wrapping_add(1)
+    }
+    if carry != u64(0) && b.len < 128 {
+        b.words[b.len] = u32(carry)
+        b.len = b.len.wrapping_add(1)
+    }
+}
+
+@no_alloc
+fn bu_mul_pow5(b: &mut BigUint, p: i32) {
+    mut rem := p
+    while rem >= 13 {
+        // 5^13 = 1220703125 < 2^32
+        bu_mul_small(b, u32(1220703125))
+        rem = rem.wrapping_sub(13)
+    }
+    if rem > 0 {
+        mut factor: u32 = 1
+        mut k: i32 = 0
+        while k < rem {
+            factor = factor.wrapping_mul(u32(5))
+            k = k.wrapping_add(1)
+        }
+        bu_mul_small(b, factor)
+    }
+}
+
+@no_alloc
+fn bu_shl(b: &mut BigUint, bits: i32) {
+    if b.len == 0 || bits <= 0 {
+        return
+    }
+    word_shift := bits / 32
+    bit_shift := bits % 32
+    if word_shift >= 128 {
+        b.len = 0
+        return
+    }
+    mut new_len := b.len.wrapping_add(word_shift)
+    if bit_shift != 0 {
+        new_len = new_len.wrapping_add(1)
+    }
+    if new_len > 128 {
+        new_len = 128
+    }
+    mut dst := new_len.wrapping_sub(1)
+    while dst >= 0 {
+        src_idx := dst.wrapping_sub(word_shift)
+        mut w: u32 = 0
+        if src_idx >= 0 && src_idx < b.len {
+            if bit_shift == 0 {
+                w = b.words[src_idx]
+            } else {
+                w = b.words[src_idx].shl(bit_shift)
+                if src_idx > 0 {
+                    w = w.bit_or(b.words[src_idx - 1].shr(32 - bit_shift))
+                }
+            }
+        } else if bit_shift != 0 && src_idx == b.len && src_idx > 0 {
+            w = b.words[src_idx - 1].shr(32 - bit_shift)
+        }
+        b.words[dst] = w
+        dst = dst.wrapping_sub(1)
+    }
+    b.len = new_len
+    bu_trim(b)
+}
+
+@no_alloc
+fn bu_cmp(a: &BigUint, b: &BigUint) -> i32 {
+    if a.len != b.len {
+        return if a.len < b.len { -1 } else { 1 }
+    }
+    mut i := a.len.wrapping_sub(1)
+    while i >= 0 {
+        if a.words[i] != b.words[i] {
+            return if a.words[i] < b.words[i] { -1 } else { 1 }
+        }
+        i = i.wrapping_sub(1)
+    }
+    0
+}
+
+@no_alloc
+unsafe fn bu_from_digits(digits: *const u8, n_digits: i32) -> BigUint {
+    mut b := bu_zero()
+    mut i: i32 = 0
+    while i < n_digits {
+        mut chunk_val: u32 = 0
+        mut chunk_mul: u32 = 1
+        mut k: i32 = 0
+        while k < 9 && i < n_digits {
+            d := u32(digits.byte_add(usize(i)).read())
+            chunk_val = chunk_val.wrapping_mul(u32(10)).wrapping_add(d)
+            chunk_mul = chunk_mul.wrapping_mul(u32(10))
+            i = i.wrapping_add(1)
+            k = k.wrapping_add(1)
+        }
+        bu_mul_small(&mut b, chunk_mul)
+        bu_add_small(&mut b, chunk_val)
+    }
+    b
+}
+
+// Compare (digits * 10^exp10, with optional positive sticky tail) against (sig * 2^exp2).
+// Returns -1 if decimal < binary, 0 if equal, +1 if decimal > binary.
+@no_alloc
+unsafe fn cmp_dec_vs_bin(digits: *const u8, n_digits: i32, sticky: bool, exp10: i32, sig: u64, exp2: i32) -> i32 {
+    mut dec := bu_from_digits(digits, n_digits)
+    if sticky {
+        // Represent sticky tail as adding 1/2 ulp of last digit: double dec + 1 and decrement exp2 side by 1.
+        bu_shl(&mut dec, 1)
+        bu_add_small(&mut dec, u32(1))
+    }
+    mut bin := bu_from_u64(sig)
+    eff_exp2 := if sticky { exp2.wrapping_add(1) } else { exp2 }
+    // dec * 5^exp10 * 2^exp10 vs bin * 2^eff_exp2
+    // Wait: if sticky, true dec is in (dec0 + 0, dec0 + 1) * 10^exp10, so (2*dec0 + 1)/2 * 10^exp10
+    // compares cleanly with exact tie broken strictly greater than dec0!
+    mut p5_dec: i32 = 0
+    mut p5_bin: i32 = 0
+    if exp10 > 0 {
+        p5_dec = exp10
+    } else if exp10 < 0 {
+        p5_bin = 0.wrapping_sub(exp10)
+    }
+    mut p2_dec: i32 = 0
+    mut p2_bin: i32 = 0
+    diff2 := exp10.wrapping_sub(eff_exp2)
+    if diff2 > 0 {
+        p2_dec = diff2
+    } else if diff2 < 0 {
+        p2_bin = 0.wrapping_sub(diff2)
+    }
+    if p5_dec > 0 {
+        bu_mul_pow5(&mut dec, p5_dec)
+    }
+    if p5_bin > 0 {
+        bu_mul_pow5(&mut bin, p5_bin)
+    }
+    if p2_dec > 0 {
+        bu_shl(&mut dec, p2_dec)
+    }
+    if p2_bin > 0 {
+        bu_shl(&mut bin, p2_bin)
+    }
+    bu_cmp(&dec, &bin)
+}
+
+@no_alloc
+fn f64_unpack_pos(bits: u64) -> (u64, i32) {
+    exp_raw := i32(bits.shr(52).bit_and(u64(0x7ff)))
+    frac := bits.bit_and(F64_FRAC_MASK)
+    if exp_raw == 0 {
+        return (frac, -1074)
+    }
+    (frac.bit_or(u64(1).shl(52)), exp_raw.wrapping_sub(1075))
+}
+
+@no_alloc
+fn f32_unpack_pos(bits: u32) -> (u64, i32) {
+    exp_raw := i32(bits.shr(23).bit_and(u32(0xff)))
+    frac := bits.bit_and(F32_FRAC_MASK)
+    if exp_raw == 0 {
+        return (u64(frac), -149)
+    }
+    (u64(frac.bit_or(u32(1).shl(23))), exp_raw.wrapping_sub(150))
+}
+
+// Compare decimal against the midpoint between positive finite f64 `bits` and `bits + 1`.
+// Returns -1 if dec < mid, 0 if dec == mid, +1 if dec > mid.
+@no_alloc
+unsafe fn cmp_dec_vs_f64_mid(digits: *const u8, n_digits: i32, sticky: bool, exp10: i32, bits: u64) -> i32 {
+    unp := f64_unpack_pos(bits)
+    // Midpoint is (2 * sig + 1) * 2^(exp2 - 1)
+    mid_sig := unp.0.shl(1).wrapping_add(u64(1))
+    mid_exp2 := unp.1.wrapping_sub(1)
+    cmp_dec_vs_bin(digits, n_digits, sticky, exp10, mid_sig, mid_exp2)
+}
+
+@no_alloc
+unsafe fn cmp_dec_vs_f32_mid(digits: *const u8, n_digits: i32, sticky: bool, exp10: i32, bits: u32) -> i32 {
+    unp := f32_unpack_pos(bits)
+    mid_sig := unp.0.shl(1).wrapping_add(u64(1))
+    mid_exp2 := unp.1.wrapping_sub(1)
+    cmp_dec_vs_bin(digits, n_digits, sticky, exp10, mid_sig, mid_exp2)
+}
+
+// Round a positive decimal value to nearest-even f64 bits (returns 0..=F64_INF_BITS).
+@no_alloc
+unsafe fn dec_to_f64_bits(digits: *const u8, n_digits: i32, sticky: bool, exp10: i32) -> u64 {
+    if n_digits == 0 {
+        return u64(0)
+    }
+    // Scientific exponent floor(log10(value))
+    sci := exp10.wrapping_add(n_digits).wrapping_sub(1)
+    if sci > 309 {
+        return F64_INF_BITS
+    }
+    if sci < -325 {
+        return u64(0)
+    }
+    // Clinger fast path: exact in f64
+    if !sticky && n_digits <= 15 && exp10 >= -22 && exp10 <= 22 {
+        mut val: u64 = 0
+        mut i: i32 = 0
+        while i < n_digits {
+            val = val.wrapping_mul(u64(10)).wrapping_add(u64(digits.byte_add(usize(i)).read()))
+            i = i.wrapping_add(1)
+        }
+        mut p10: f64 = 1.0
+        abs_e := if exp10 < 0 { 0.wrapping_sub(exp10) } else { exp10 }
+        mut k: i32 = 0
+        while k < abs_e {
+            p10 = p10 * 10.0
+            k = k.wrapping_add(1)
+        }
+        f := if exp10 >= 0 { f64(val) * p10 } else { f64(val) / p10 }
+        return f.to_u64_bits()
+    }
+
+    // Exact binary search across ordered non-negative IEEE-754 f64 bit patterns [0 .. F64_INF_BITS).
+    // Note: IEEE-754 non-negative floats are strictly monotonic as u64!
+    // Search for the largest `lo` such that dec >= mid(lo) (so answer is lo+1 or tie-to-even).
+    // Actually: find smallest `k` in [0, F64_INF_BITS] where dec <= mid(k) (with mid(INF-1) = 2^1024 - 2^970).
+    mut lo: u64 = 0
+    mut hi: u64 = F64_INF_BITS
+    while lo < hi {
+        mid := lo.wrapping_add(hi.wrapping_sub(lo).shr(1))
+        c := cmp_dec_vs_f64_mid(digits, n_digits, sticky, exp10, mid)
+        if c > 0 {
+            lo = mid.wrapping_add(u64(1))
+        } else if c < 0 {
+            hi = mid
+        } else {
+            // Exact halfway tie between `mid` and `mid + 1`: pick even LSB.
+            if mid.bit_and(u64(1)) == u64(0) {
+                return mid
+            }
+            return mid.wrapping_add(u64(1))
+        }
+    }
+    lo
+}
+
+// Round a positive decimal value to nearest-even f32 bits (returns 0..=F32_INF_BITS).
+@no_alloc
+unsafe fn dec_to_f32_bits(digits: *const u8, n_digits: i32, sticky: bool, exp10: i32) -> u32 {
+    if n_digits == 0 {
+        return u32(0)
+    }
+    sci := exp10.wrapping_add(n_digits).wrapping_sub(1)
+    if sci > 39 {
+        return F32_INF_BITS
+    }
+    if sci < -46 {
+        return u32(0)
+    }
+    if !sticky && n_digits <= 7 && exp10 >= -10 && exp10 <= 10 {
+        mut val: u32 = 0
+        mut i: i32 = 0
+        while i < n_digits {
+            val = val.wrapping_mul(u32(10)).wrapping_add(u32(digits.byte_add(usize(i)).read()))
+            i = i.wrapping_add(1)
+        }
+        mut p10: f32 = 1.0
+        abs_e := if exp10 < 0 { 0.wrapping_sub(exp10) } else { exp10 }
+        mut k: i32 = 0
+        while k < abs_e {
+            p10 = p10 * 10.0
+            k = k.wrapping_add(1)
+        }
+        f := if exp10 >= 0 { f32(val) * p10 } else { f32(val) / p10 }
+        return f.to_u32_bits()
+    }
+    mut lo: u32 = 0
+    mut hi: u32 = F32_INF_BITS
+    while lo < hi {
+        mid := lo.wrapping_add(hi.wrapping_sub(lo).shr(1))
+        c := cmp_dec_vs_f32_mid(digits, n_digits, sticky, exp10, mid)
+        if c > 0 {
+            lo = mid.wrapping_add(u32(1))
+        } else if c < 0 {
+            hi = mid
+        } else {
+            if mid.bit_and(u32(1)) == u32(0) {
+                return mid
+            }
+            return mid.wrapping_add(u32(1))
+        }
+    }
+    lo
+}
+
+// Pack exact positive binary significand `sig * 2^exp2` (with sticky bit if truncated) into f64/f32.
+@no_alloc
+fn pack_bin_to_f64(sig_in: u64, exp2_in: i32, sticky_in: bool) -> u64 {
+    if sig_in == u64(0) {
+        return u64(0)
+    }
+    mut sig := sig_in
+    mut exp2 := exp2_in
+    mut sticky := sticky_in
+    // Normalize msb position (0..63)
+    mut msb: i32 = 63
+    while msb > 0 && sig.shr(msb) == u64(0) {
+        msb = msb.wrapping_sub(1)
+    }
+    // Real exponent of MSB is unbiased_exp = msb + exp2.
+    unbiased := msb.wrapping_add(exp2)
+    if unbiased > 1023 {
+        return F64_INF_BITS
+    }
+    if unbiased < -1075 {
+        return u64(0)
+    }
+    // Target exponent of LSB for IEEE-754 f64: max(unbiased - 52, -1074).
+    target_lsb_exp := if unbiased - 52 < -1074 { -1074 } else { unbiased - 52 }
+    shift := target_lsb_exp.wrapping_sub(exp2)
+    mut mant: u64 = 0
+    mut round_bit := false
+    if shift <= 0 {
+        lshift := 0.wrapping_sub(shift)
+        mant = sig.shl(lshift)
+    } else if shift <= 63 {
+        mant = sig.shr(shift)
+        rb_mask := u64(1).shl(shift - 1)
+        round_bit = sig.bit_and(rb_mask) != u64(0)
+        if shift > 1 {
+            low_mask := rb_mask.wrapping_sub(u64(1))
+            if sig.bit_and(low_mask) != u64(0) {
+                sticky = true
+            }
+        }
+    } else if shift == 64 {
+        mant = u64(0)
+        round_bit = sig.shr(63) != u64(0)
+        if sig.bit_and(I64_MAX_U) != u64(0) {
+            sticky = true
+        }
+    } else {
+        return u64(0)
+    }
+    if round_bit && (sticky || mant.bit_and(u64(1)) != u64(0)) {
+        mant = mant.wrapping_add(u64(1))
+    }
+    if unbiased - 52 < -1074 {
+        // Subnormal (may have rounded up to smallest normal 1 << 52)
+        return mant
+    }
+    mut biased_exp := unbiased.wrapping_add(1023)
+    if mant >= u64(1).shl(53) {
+        mant = mant.shr(1)
+        biased_exp = biased_exp.wrapping_add(1)
+    }
+    if biased_exp >= 2047 {
+        return F64_INF_BITS
+    }
+    u64(biased_exp).shl(52).bit_or(mant.bit_and(F64_FRAC_MASK))
+}
+
+@no_alloc
+fn pack_bin_to_f32(sig_in: u64, exp2_in: i32, sticky_in: bool) -> u32 {
+    if sig_in == u64(0) {
+        return u32(0)
+    }
+    mut sig := sig_in
+    mut exp2 := exp2_in
+    mut sticky := sticky_in
+    mut msb: i32 = 63
+    while msb > 0 && sig.shr(msb) == u64(0) {
+        msb = msb.wrapping_sub(1)
+    }
+    unbiased := msb.wrapping_add(exp2)
+    if unbiased > 127 {
+        return F32_INF_BITS
+    }
+    if unbiased < -150 {
+        return u32(0)
+    }
+    target_lsb_exp := if unbiased - 23 < -149 { -149 } else { unbiased - 23 }
+    shift := target_lsb_exp.wrapping_sub(exp2)
+    mut mant: u64 = 0
+    mut round_bit := false
+    if shift <= 0 {
+        mant = sig.shl(0.wrapping_sub(shift))
+    } else if shift <= 63 {
+        mant = sig.shr(shift)
+        rb_mask := u64(1).shl(shift - 1)
+        round_bit = sig.bit_and(rb_mask) != u64(0)
+        if shift > 1 {
+            if sig.bit_and(rb_mask.wrapping_sub(u64(1))) != u64(0) {
+                sticky = true
+            }
+        }
+    } else if shift == 64 {
+        mant = u64(0)
+        round_bit = sig.shr(63) != u64(0)
+        if sig.bit_and(I64_MAX_U) != u64(0) {
+            sticky = true
+        }
+    } else {
+        return u32(0)
+    }
+    if round_bit && (sticky || mant.bit_and(u64(1)) != u64(0)) {
+        mant = mant.wrapping_add(u64(1))
+    }
+    if unbiased - 23 < -149 {
+        return u32(mant)
+    }
+    mut biased_exp := unbiased.wrapping_add(127)
+    if mant >= u64(1).shl(24) {
+        mant = mant.shr(1)
+        biased_exp = biased_exp.wrapping_add(1)
+    }
+    if biased_exp >= 255 {
+        return F32_INF_BITS
+    }
+    u32(biased_exp).shl(23).bit_or(u32(mant).bit_and(F32_FRAC_MASK))
+}
+
+@repr(C)
+struct ParsedFloat64 {
+    bits: u64,
+    erange: bool,
+    end: *const u8,
+}
+
+@no_alloc
+unsafe fn parse_signed_exp(p_in: *const u8, max_mag: i32) -> (i32, *const u8, bool) {
+    mut p := p_in
+    mut exp_neg := false
+    sc := p.read()
+    if sc == b'-' {
+        exp_neg = true
+        p = p.byte_add(usize(1))
+    } else if sc == b'+' {
+        p = p.byte_add(usize(1))
+    }
+    mut any_exp := false
+    mut exp_val: i32 = 0
+    while true {
+        ec := p.read()
+        if ec < b'0' || ec > b'9' {
+            break
+        }
+        any_exp = true
+        if exp_val < max_mag {
+            exp_val = exp_val.wrapping_mul(10).wrapping_add(i32(ec.wrapping_sub(b'0')))
+        }
+        p = p.byte_add(usize(1))
+    }
+    if !any_exp {
+        return (0, p_in, false)
+    }
+    if exp_neg {
+        exp_val = 0.wrapping_sub(exp_val)
+    }
+    (exp_val, p, true)
+}
+
+@no_alloc
+unsafe fn parse_float_core(nptr: *const u8, is_f32: bool) -> ParsedFloat64 {
+    if nptr.is_null() {
+        return ParsedFloat64 { bits: u64(0), erange: false, end: nptr }
+    }
+    mut p := nptr
+    while is_ascii_space(p.read()) {
+        p = p.byte_add(usize(1))
+    }
+    mut neg := false
+    c0 := p.read()
+    if c0 == b'-' {
+        neg = true
+        p = p.byte_add(usize(1))
+    } else if c0 == b'+' {
+        p = p.byte_add(usize(1))
+    }
+    sign64 := if neg { I64_MIN_MAG_U } else { u64(0) }
+    sign32 := if neg { u32(0x80000000) } else { u32(0) }
+
+    // INF / INFINITY
+    if match_ci_prefix(p, c"infinity".as_ptr().cast<u8>(), usize(8)) {
+        inf_b := if is_f32 { u64(F32_INF_BITS.bit_or(sign32)) } else { F64_INF_BITS.bit_or(sign64) }
+        return ParsedFloat64 { bits: inf_b, erange: false, end: p.byte_add(usize(8)) }
+    }
+    if match_ci_prefix(p, c"inf".as_ptr().cast<u8>(), usize(3)) {
+        inf_b := if is_f32 { u64(F32_INF_BITS.bit_or(sign32)) } else { F64_INF_BITS.bit_or(sign64) }
+        return ParsedFloat64 { bits: inf_b, erange: false, end: p.byte_add(usize(3)) }
+    }
+    // NAN / NAN(n-char-seq)
+    if match_ci_prefix(p, c"nan".as_ptr().cast<u8>(), usize(3)) {
+        mut np := p.byte_add(usize(3))
+        if np.read() == b'(' {
+            mut scan := np.byte_add(usize(1))
+            mut valid := true
+            while true {
+                ch := scan.read()
+                if ch == b')' {
+                    np = scan.byte_add(usize(1))
+                    break
+                }
+                is_ok := (ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || ch == b'_'
+                if !is_ok {
+                    valid = false
+                    break
+                }
+                scan = scan.byte_add(usize(1))
+            }
+            if !valid {
+                np = p.byte_add(usize(3))
+            }
+        }
+        nan_b := if is_f32 { u64(F32_QNAN_BITS.bit_or(sign32)) } else { F64_QNAN_BITS.bit_or(sign64) }
+        return ParsedFloat64 { bits: nan_b, erange: false, end: np }
+    }
+
+    // Hex floating-point: 0x[hh][.hh][p[+-]dd]
+    hc0 := p.read()
+    hc1 := if hc0 != u8(0) { p.byte_add(usize(1)).read() } else { u8(0) }
+    if hc0 == b'0' && (hc1 == b'x' || hc1 == b'X') {
+        mut hp := p.byte_add(usize(2))
+        mut sig: u64 = 0
+        mut sig_bits: i32 = 0
+        mut sticky := false
+        mut exp2: i32 = 0
+        mut seen_dot := false
+        mut any_hex := false
+        while true {
+            ch := hp.read()
+            if ch == b'.' && !seen_dot {
+                seen_dot = true
+                hp = hp.byte_add(usize(1))
+                continue
+            }
+            dv := digit_val(ch)
+            if dv < 0 || dv >= 16 {
+                break
+            }
+            any_hex = true
+            if sig == u64(0) && dv == 0 {
+                if seen_dot {
+                    exp2 = exp2.wrapping_sub(4)
+                }
+            } else if sig_bits <= 56 {
+                sig = sig.shl(4).bit_or(u64(dv))
+                sig_bits = sig_bits.wrapping_add(4)
+                if seen_dot {
+                    exp2 = exp2.wrapping_sub(4)
+                }
+            } else {
+                if dv != 0 {
+                    sticky = true
+                }
+                if !seen_dot {
+                    exp2 = exp2.wrapping_add(4)
+                }
+            }
+            hp = hp.byte_add(usize(1))
+        }
+        if any_hex {
+            pe := hp.read()
+            if pe == b'p' || pe == b'P' {
+                ep := parse_signed_exp(hp.byte_add(usize(1)), 100000)
+                if ep.2 {
+                    exp2 = exp2.wrapping_add(ep.0)
+                    hp = ep.1
+                }
+            }
+            if sig == u64(0) {
+                zb := if is_f32 { u64(sign32) } else { sign64 }
+                return ParsedFloat64 { bits: zb, erange: false, end: hp }
+            }
+            if is_f32 {
+                mag32 := pack_bin_to_f32(sig, exp2, sticky)
+                er := mag32 == F32_INF_BITS || mag32 == u32(0)
+                return ParsedFloat64 { bits: u64(mag32.bit_or(sign32)), erange: er, end: hp }
+            }
+            mag64 := pack_bin_to_f64(sig, exp2, sticky)
+            er := mag64 == F64_INF_BITS || mag64 == u64(0)
+            return ParsedFloat64 { bits: mag64.bit_or(sign64), erange: er, end: hp }
+        }
+        // Fallback: "0x" without hex digits parses as 0 stopping before 'x'.
+        zb := if is_f32 { u64(sign32) } else { sign64 }
+        return ParsedFloat64 { bits: zb, erange: false, end: p.byte_add(usize(1)) }
+    }
+
+    // Decimal floating-point
+    mut digits: [u8; 780] = [u8(0); 780]
+    mut n_digits: i32 = 0
+    mut sticky := false
+    mut exp10: i32 = 0
+    mut seen_dot := false
+    mut any_dec := false
+    mut dp := p
+
+    while true {
+        ch := dp.read()
+        if ch == b'.' && !seen_dot {
+            seen_dot = true
+            dp = dp.byte_add(usize(1))
+            continue
+        }
+        if ch < b'0' || ch > b'9' {
+            break
+        }
+        any_dec = true
+        d := ch.wrapping_sub(b'0')
+        if n_digits == 0 && d == u8(0) {
+            if seen_dot {
+                exp10 = exp10.wrapping_sub(1)
+            }
+        } else if n_digits < 768 {
+            digits[n_digits] = d
+            n_digits = n_digits.wrapping_add(1)
+            if seen_dot {
+                exp10 = exp10.wrapping_sub(1)
+            }
+        } else {
+            if d != u8(0) {
+                sticky = true
+            }
+            if !seen_dot {
+                exp10 = exp10.wrapping_add(1)
+            }
+        }
+        dp = dp.byte_add(usize(1))
+    }
+
+    if !any_dec {
+        return ParsedFloat64 { bits: u64(0), erange: false, end: nptr }
+    }
+
+    // Optional exponent [eE][+-]?[0-9]+
+    ec := dp.read()
+    if ec == b'e' || ec == b'E' {
+        ep := parse_signed_exp(dp.byte_add(usize(1)), 100000)
+        if ep.2 {
+            exp10 = exp10.wrapping_add(ep.0)
+            dp = ep.1
+        }
+    }
+
+    // Strip trailing zero digits when !sticky to shrink BigUint work.
+    if !sticky {
+        while n_digits > 0 && digits[n_digits - 1] == u8(0) {
+            n_digits = n_digits.wrapping_sub(1)
+            exp10 = exp10.wrapping_add(1)
+        }
+    }
+
+    if n_digits == 0 {
+        zb := if is_f32 { u64(sign32) } else { sign64 }
+        return ParsedFloat64 { bits: zb, erange: false, end: dp }
+    }
+
+    if is_f32 {
+        mag32 := dec_to_f32_bits(addr_of(digits[0]), n_digits, sticky, exp10)
+        er := mag32 == F32_INF_BITS || mag32 == u32(0)
+        return ParsedFloat64 { bits: u64(mag32.bit_or(sign32)), erange: er, end: dp }
+    }
+    mag64 := dec_to_f64_bits(addr_of(digits[0]), n_digits, sticky, exp10)
+    er := mag64 == F64_INF_BITS || mag64 == u64(0)
+    ParsedFloat64 { bits: mag64.bit_or(sign64), erange: er, end: dp }
+}
+
+@export("dlibc_strtod")
+pub extern "C" fn dlibc_strtod(nptr: *const u8, endptr: *mut *mut u8) -> f64 {
+    unsafe {
+        r := parse_float_core(nptr, false)
+        if !endptr.is_null() {
+            endptr.write(r.end.cast_mut())
+        }
+        if r.erange {
+            err.dlibc_set_errno(ty.ERANGE)
+        }
+        f64.from_u64_bits(r.bits)
+    }
+}
+
+@export("dlibc_strtof")
+pub extern "C" fn dlibc_strtof(nptr: *const u8, endptr: *mut *mut u8) -> f32 {
+    unsafe {
+        r := parse_float_core(nptr, true)
+        if !endptr.is_null() {
+            endptr.write(r.end.cast_mut())
+        }
+        if r.erange {
+            err.dlibc_set_errno(ty.ERANGE)
+        }
+        f32.from_u32_bits(u32(r.bits.bit_and(u64(0xffffffff))))
+    }
+}
+
+@export("dlibc_strtold")
+pub extern "C" fn dlibc_strtold(nptr: *const u8, endptr: *mut *mut u8) -> f64 {
+    dlibc_strtod(nptr, endptr)
+}
+
+@export("dlibc_atof")
+pub extern "C" fn dlibc_atof(nptr: *const u8) -> f64 {
+    dlibc_strtod(nptr, ffi.null_mut<*mut u8>())
+}
+
+// ============================================================================
+// Integer arithmetic: abs/labs/llabs/imaxabs/div/ldiv/lldiv/imaxdiv
+// ============================================================================
+
+@export("dlibc_abs")
+pub extern "C" fn dlibc_abs(x: i32) -> i32 {
+    if x < 0 { 0.wrapping_sub(x) } else { x }
+}
+
+@export("dlibc_labs")
+pub extern "C" fn dlibc_labs(x: i64) -> i64 {
+    if x < 0 { i64(0).wrapping_sub(x) } else { x }
+}
+
+@export("dlibc_llabs")
+pub extern "C" fn dlibc_llabs(x: i64) -> i64 {
+    dlibc_labs(x)
+}
+
+@export("dlibc_imaxabs")
+pub extern "C" fn dlibc_imaxabs(x: i64) -> i64 {
+    dlibc_labs(x)
+}
+
+@export("dlibc_div")
+pub extern "C" fn dlibc_div(numer: i32, denom: i32) -> ty.DivT {
+    ty.DivT { quot: numer / denom, rem: numer % denom }
+}
+
+@export("dlibc_ldiv")
+pub extern "C" fn dlibc_ldiv(numer: i64, denom: i64) -> ty.LdivT {
+    ty.LdivT { quot: numer / denom, rem: numer % denom }
+}
+
+@export("dlibc_lldiv")
+pub extern "C" fn dlibc_lldiv(numer: i64, denom: i64) -> ty.LldivT {
+    ty.LldivT { quot: numer / denom, rem: numer % denom }
+}
+
+@export("dlibc_imaxdiv")
+pub extern "C" fn dlibc_imaxdiv(numer: i64, denom: i64) -> ty.ImaxdivT {
+    ty.ImaxdivT { quot: numer / denom, rem: numer % denom }
+}
+
+// ============================================================================
+// PRNG: srand / rand / rand_r (RAND_MAX = 2147483647)
+// ============================================================================
+
+@export("dlibc_rand_r")
+pub extern "C" fn dlibc_rand_r(seedp: *mut u32) -> i32 {
+    unsafe {
+        if seedp.is_null() {
+            return 0
+        }
+        next := seedp.read().wrapping_mul(u32(1103515245)).wrapping_add(u32(12345))
+        seedp.write(next)
+        i32(next.shr(1).bit_and(u32(0x7fffffff)))
+    }
+}
+
+@export("dlibc_srand")
+pub extern "C" fn dlibc_srand(seed: u32) {
+    unsafe {
+        sp := ptr(addr_of_mut(RAND_STATE).addr())
+        sys.atomic_store_u32(sp, seed.bit_xor(u32(1)))
+    }
+}
+
+@export("dlibc_rand")
+pub extern "C" fn dlibc_rand() -> i32 {
+    unsafe {
+        sp := ptr(addr_of_mut(RAND_STATE).addr())
+        while true {
+            raw := sys.atomic_load_u32(sp)
+            cur := raw.bit_xor(u32(1))
+            next := cur.wrapping_mul(u32(1103515245)).wrapping_add(u32(12345))
+            if sys.atomic_cas_u32(sp, raw, next.bit_xor(u32(1))) == raw {
+                return i32(next.shr(1).bit_and(u32(0x7fffffff)))
+            }
+        }
+        0
+    }
+}
+
+// ============================================================================
+// Sorting & searching: qsort / qsort_r (introsort) / bsearch
+// ============================================================================
+
+unsafe fn swap_bytes(a: *mut u8, b: *mut u8, size: usize) {
+    if a.addr() == b.addr() || size == usize(0) {
+        return
+    }
+    mut tmp: [u8; 64] = [u8(0); 64]
+    mut off: usize = 0
+    while off < size {
+        mut chunk := size.wrapping_sub(off)
+        if chunk > usize(64) {
+            chunk = usize(64)
+        }
+        tp := addr_of_mut(tmp[0])
+        pa := a.byte_add(off)
+        pb := b.byte_add(off)
+        local_memcpy(tp, pa.cast_const(), chunk)
+        local_memcpy(pa, pb.cast_const(), chunk)
+        local_memcpy(pb, tp.cast_const(), chunk)
+        off = off.wrapping_add(chunk)
+    }
+}
+
+unsafe fn call_cmp_r(a: *const u8, b: *const u8, cmp: Option<DlibcCmpFn>, cmp_r: Option<DlibcCmpRFn>, arg: *mut u8) -> i32 {
+    match cmp_r {
+        .Some(f) => return f(a, b, arg),
+        .None => {},
+    }
+    match cmp {
+        .Some(f) => f(a, b),
+        .None => 0,
+    }
+}
+
+unsafe fn sift_down(base: *mut u8, root_in: usize, end: usize, size: usize, cmp: Option<DlibcCmpFn>, cmp_r: Option<DlibcCmpRFn>, arg: *mut u8) {
+    mut root := root_in
+    while true {
+        child := root.wrapping_mul(usize(2)).wrapping_add(usize(1))
+        if child >= end {
+            return
+        }
+        mut swap_idx := root
+        if call_cmp_r(base.byte_add(swap_idx.wrapping_mul(size)).cast_const(), base.byte_add(child.wrapping_mul(size)).cast_const(), cmp, cmp_r, arg) < 0 {
+            swap_idx = child
+        }
+        right := child.wrapping_add(usize(1))
+        if right < end {
+            if call_cmp_r(base.byte_add(swap_idx.wrapping_mul(size)).cast_const(), base.byte_add(right.wrapping_mul(size)).cast_const(), cmp, cmp_r, arg) < 0 {
+                swap_idx = right
+            }
+        }
+        if swap_idx == root {
+            return
+        }
+        swap_bytes(base.byte_add(root.wrapping_mul(size)), base.byte_add(swap_idx.wrapping_mul(size)), size)
+        root = swap_idx
+    }
+}
+
+unsafe fn heapsort_slice(base: *mut u8, n: usize, size: usize, cmp: Option<DlibcCmpFn>, cmp_r: Option<DlibcCmpRFn>, arg: *mut u8) {
+    if n < usize(2) {
+        return
+    }
+    mut start := n.shr(1)
+    while start > usize(0) {
+        start = start.wrapping_sub(usize(1))
+        sift_down(base, start, n, size, cmp, cmp_r, arg)
+    }
+    mut end := n
+    while end > usize(1) {
+        end = end.wrapping_sub(usize(1))
+        swap_bytes(base, base.byte_add(end.wrapping_mul(size)), size)
+        sift_down(base, usize(0), end, size, cmp, cmp_r, arg)
+    }
+}
+
+unsafe fn insertion_sort_slice(base: *mut u8, n: usize, size: usize, cmp: Option<DlibcCmpFn>, cmp_r: Option<DlibcCmpRFn>, arg: *mut u8) {
+    mut i: usize = 1
+    while i < n {
+        mut j := i
+        while j > usize(0) {
+            prev := base.byte_add(j.wrapping_sub(usize(1)).wrapping_mul(size))
+            cur := base.byte_add(j.wrapping_mul(size))
+            if call_cmp_r(prev.cast_const(), cur.cast_const(), cmp, cmp_r, arg) <= 0 {
+                break
+            }
+            swap_bytes(prev, cur, size)
+            j = j.wrapping_sub(usize(1))
+        }
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+unsafe fn median3_to_last(base: *mut u8, n: usize, size: usize, cmp: Option<DlibcCmpFn>, cmp_r: Option<DlibcCmpRFn>, arg: *mut u8) {
+    mid := n.shr(1)
+    last := n.wrapping_sub(usize(1))
+    p0 := base
+    pm := base.byte_add(mid.wrapping_mul(size))
+    pl := base.byte_add(last.wrapping_mul(size))
+    if call_cmp_r(p0.cast_const(), pm.cast_const(), cmp, cmp_r, arg) > 0 {
+        swap_bytes(p0, pm, size)
+    }
+    if call_cmp_r(pm.cast_const(), pl.cast_const(), cmp, cmp_r, arg) > 0 {
+        swap_bytes(pm, pl, size)
+        if call_cmp_r(p0.cast_const(), pm.cast_const(), cmp, cmp_r, arg) > 0 {
+            swap_bytes(p0, pm, size)
+        }
+    }
+    swap_bytes(pm, pl, size)
+}
+
+unsafe fn introsort_loop(base_in: *mut u8, n_in: usize, size: usize, depth_in: i32, cmp: Option<DlibcCmpFn>, cmp_r: Option<DlibcCmpRFn>, arg: *mut u8) {
+    mut base := base_in
+    mut n := n_in
+    mut depth := depth_in
+    while n > usize(16) {
+        if depth <= 0 {
+            heapsort_slice(base, n, size, cmp, cmp_r, arg)
+            return
+        }
+        depth = depth.wrapping_sub(1)
+        median3_to_last(base, n, size, cmp, cmp_r, arg)
+        pivot := base.byte_add(n.wrapping_sub(usize(1)).wrapping_mul(size))
+        // 3-way partition (Dutch national flag) so all-equal arrays run in O(n).
+        mut lt: usize = 0
+        mut i: usize = 0
+        mut gt := n.wrapping_sub(usize(1))
+        while i < gt {
+            cur := base.byte_add(i.wrapping_mul(size))
+            c := call_cmp_r(cur.cast_const(), pivot.cast_const(), cmp, cmp_r, arg)
+            if c < 0 {
+                swap_bytes(base.byte_add(lt.wrapping_mul(size)), cur, size)
+                lt = lt.wrapping_add(usize(1))
+                i = i.wrapping_add(usize(1))
+            } else if c > 0 {
+                gt = gt.wrapping_sub(usize(1))
+                swap_bytes(cur, base.byte_add(gt.wrapping_mul(size)), size)
+            } else {
+                i = i.wrapping_add(usize(1))
+            }
+        }
+        swap_bytes(base.byte_add(gt.wrapping_mul(size)), pivot, size)
+        // [0..lt) < pivot, [lt..=gt] == pivot, (gt..n) > pivot
+        left_n := lt
+        right_start := gt.wrapping_add(usize(1))
+        right_n := n.wrapping_sub(right_start)
+        if left_n < right_n {
+            introsort_loop(base, left_n, size, depth, cmp, cmp_r, arg)
+            base = base.byte_add(right_start.wrapping_mul(size))
+            n = right_n
+        } else {
+            introsort_loop(base.byte_add(right_start.wrapping_mul(size)), right_n, size, depth, cmp, cmp_r, arg)
+            n = left_n
+        }
+    }
+    insertion_sort_slice(base, n, size, cmp, cmp_r, arg)
+}
+
+@no_alloc
+fn floor_log2_usize(x_in: usize) -> i32 {
+    mut x := x_in
+    mut d: i32 = 0
+    while x > usize(1) {
+        x = x.shr(1)
+        d = d.wrapping_add(1)
+    }
+    d
+}
+
+@export("dlibc_qsort")
+pub extern "C" fn dlibc_qsort(base: *mut u8, nmemb: usize, size: usize, compar: Option<DlibcCmpFn>) {
+    if base.is_null() || nmemb < usize(2) || size == usize(0) {
+        return
+    }
+    match compar {
+        .None => return,
+        .Some(_) => {},
+    }
+    unsafe {
+        depth := floor_log2_usize(nmemb).wrapping_mul(2)
+        introsort_loop(base, nmemb, size, depth, compar, .None, ffi.null_mut<u8>())
+    }
+}
+
+// POSIX.1-2024 / GNU argument order: (base, nmemb, size, compar, arg).
+@export("dlibc_qsort_r")
+pub extern "C" fn dlibc_qsort_r(base: *mut u8, nmemb: usize, size: usize, compar: Option<DlibcCmpRFn>, arg: *mut u8) {
+    if base.is_null() || nmemb < usize(2) || size == usize(0) {
+        return
+    }
+    match compar {
+        .None => return,
+        .Some(_) => {},
+    }
+    unsafe {
+        depth := floor_log2_usize(nmemb).wrapping_mul(2)
+        introsort_loop(base, nmemb, size, depth, .None, compar, arg)
+    }
+}
+
+@export("dlibc_bsearch")
+pub extern "C" fn dlibc_bsearch(key: *const u8, base: *const u8, nmemb: usize, size: usize, compar: Option<DlibcCmpFn>) -> *mut u8 {
+    if key.is_null() || base.is_null() || nmemb == usize(0) || size == usize(0) {
+        return ffi.null_mut<u8>()
+    }
+    cmp_fn := match compar {
+        .Some(f) => f,
+        .None => return ffi.null_mut<u8>(),
+    }
+    unsafe {
+        mut lo: usize = 0
+        mut hi := nmemb
+        while lo < hi {
+            mid := lo.wrapping_add(hi.wrapping_sub(lo).shr(1))
+            elem := base.byte_add(mid.wrapping_mul(size))
+            c := cmp_fn(key, elem)
+            if c < 0 {
+                hi = mid
+            } else if c > 0 {
+                lo = mid.wrapping_add(usize(1))
+            } else {
+                return elem.cast_mut()
+            }
+        }
+        ffi.null_mut<u8>()
+    }
+}
+
+// ============================================================================
+// Allocation-backed string duplication: strdup / strndup
+// ============================================================================
+
+@export("dlibc_strdup")
+pub extern "C" fn dlibc_strdup(s: *const u8) -> *mut u8 {
+    if s.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    unsafe {
+        n := local_strlen(s)
+        if n == USIZE_MAX {
+            err.dlibc_set_errno(ty.ENOMEM)
+            return ffi.null_mut<u8>()
+        }
+        out := alloc.dlibc_malloc(n.wrapping_add(usize(1)))
+        if out.is_null() {
+            return out
+        }
+        local_memcpy(out, s, n)
+        out.byte_add(n).write(u8(0))
+        out
+    }
+}
+
+@export("dlibc_strndup")
+pub extern "C" fn dlibc_strndup(s: *const u8, max_n: usize) -> *mut u8 {
+    if s.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    unsafe {
+        mut n: usize = 0
+        while n < max_n && s.byte_add(n).read() != u8(0) {
+            n = n.wrapping_add(usize(1))
+        }
+        if n == USIZE_MAX {
+            err.dlibc_set_errno(ty.ENOMEM)
+            return ffi.null_mut<u8>()
+        }
+        out := alloc.dlibc_malloc(n.wrapping_add(usize(1)))
+        if out.is_null() {
+            return out
+        }
+        local_memcpy(out, s, n)
+        out.byte_add(n).write(u8(0))
+        out
+    }
+}
+
+// ============================================================================
+// Process control: atexit / at_quick_exit / exit / quick_exit / _Exit / abort / system
+// ============================================================================
+
+@export("dlibc_register_exit_flush")
+pub extern "C" fn dlibc_register_exit_flush(func: Option<DlibcAtexitFn>) {
+    unsafe {
+        spin_lock(addr_of_mut(EXIT_LOCK))
+        EXIT_FLUSH_FN = func
+        spin_unlock(addr_of_mut(EXIT_LOCK))
+    }
+}
+
+@export("dlibc_atexit")
+pub extern "C" fn dlibc_atexit(func: Option<DlibcAtexitFn>) -> i32 {
+    match func {
+        .None => return -1,
+        .Some(_) => {},
+    }
+    unsafe {
+        spin_lock(addr_of_mut(EXIT_LOCK))
+        if ATEXIT_COUNT >= MAX_ATEXIT {
+            spin_unlock(addr_of_mut(EXIT_LOCK))
+            return -1
+        }
+        ATEXIT_FNS[ATEXIT_COUNT] = func
+        ATEXIT_COUNT = ATEXIT_COUNT.wrapping_add(1)
+        spin_unlock(addr_of_mut(EXIT_LOCK))
+        0
+    }
+}
+
+@export("dlibc_at_quick_exit")
+pub extern "C" fn dlibc_at_quick_exit(func: Option<DlibcAtexitFn>) -> i32 {
+    match func {
+        .None => return -1,
+        .Some(_) => {},
+    }
+    unsafe {
+        spin_lock(addr_of_mut(EXIT_LOCK))
+        if QUICK_EXIT_COUNT >= MAX_ATEXIT {
+            spin_unlock(addr_of_mut(EXIT_LOCK))
+            return -1
+        }
+        QUICK_EXIT_FNS[QUICK_EXIT_COUNT] = func
+        QUICK_EXIT_COUNT = QUICK_EXIT_COUNT.wrapping_add(1)
+        spin_unlock(addr_of_mut(EXIT_LOCK))
+        0
+    }
+}
+
+@export("dlibc_exit")
+pub extern "C" fn dlibc_exit(status: i32) {
+    unsafe {
+        while true {
+            spin_lock(addr_of_mut(EXIT_LOCK))
+            if ATEXIT_COUNT <= 0 {
+                flush := EXIT_FLUSH_FN
+                EXIT_FLUSH_FN = .None
+                spin_unlock(addr_of_mut(EXIT_LOCK))
+                match flush {
+                    .Some(f) => f(),
+                    .None => {},
+                }
+                break
+            }
+            ATEXIT_COUNT = ATEXIT_COUNT.wrapping_sub(1)
+            hook := ATEXIT_FNS[ATEXIT_COUNT]
+            ATEXIT_FNS[ATEXIT_COUNT] = .None
+            spin_unlock(addr_of_mut(EXIT_LOCK))
+            match hook {
+                .Some(f) => f(),
+                .None => {},
+            }
+        }
+        os.os_exit(status)
+    }
+}
+
+@export("dlibc_quick_exit")
+pub extern "C" fn dlibc_quick_exit(status: i32) {
+    unsafe {
+        while true {
+            spin_lock(addr_of_mut(EXIT_LOCK))
+            if QUICK_EXIT_COUNT <= 0 {
+                spin_unlock(addr_of_mut(EXIT_LOCK))
+                break
+            }
+            QUICK_EXIT_COUNT = QUICK_EXIT_COUNT.wrapping_sub(1)
+            hook := QUICK_EXIT_FNS[QUICK_EXIT_COUNT]
+            QUICK_EXIT_FNS[QUICK_EXIT_COUNT] = .None
+            spin_unlock(addr_of_mut(EXIT_LOCK))
+            match hook {
+                .Some(f) => f(),
+                .None => {},
+            }
+        }
+        os.os_exit(status)
+    }
+}
+
+@export("dlibc__Exit")
+pub extern "C" fn dlibc__Exit(status: i32) {
+    unsafe { os.os_exit(status) }
+}
+
+@export("dlibc_abort")
+pub extern "C" fn dlibc_abort() {
+    unsafe {
+        _ := os.os_kill(os.os_getpid(), ty.SIGABRT)
+        os.os_exit(134)
+    }
+}
+
+// ============================================================================
+// Environment: getenv / setenv / unsetenv / putenv
+// ============================================================================
+
+@no_alloc
+unsafe fn env_match_key(entry: *const u8, name: *const u8, name_len: usize) -> bool {
+    if entry.is_null() {
+        return false
+    }
+    mut i: usize = 0
+    while i < name_len {
+        ec := entry.byte_add(i).read()
+        if ec == u8(0) || ec != name.byte_add(i).read() {
+            return false
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    entry.byte_add(name_len).read() == b'='
+}
+
+@no_alloc
+unsafe fn has_eq_or_empty(name: *const u8) -> bool {
+    if name.is_null() || name.read() == u8(0) {
+        return true
+    }
+    mut i: usize = 0
+    while true {
+        c := name.byte_add(i).read()
+        if c == u8(0) {
+            return false
+        }
+        if c == b'=' {
+            return true
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    true
+}
+
+unsafe fn env_ensure_init_locked() -> bool {
+    if ENV_INIT {
+        return true
+    }
+    src := os.os_environ()
+    mut count: usize = 0
+    if !src.is_null() {
+        while !src.add(count).read().is_null() {
+            count = count.wrapping_add(usize(1))
+        }
+    }
+    cap := count.wrapping_add(usize(16))
+    ptrs_raw := alloc.dlibc_calloc(cap.wrapping_add(usize(1)), usize(8))
+    owned_raw := alloc.dlibc_calloc(cap, usize(1))
+    if ptrs_raw.is_null() || owned_raw.is_null() {
+        alloc.dlibc_free(ptrs_raw)
+        alloc.dlibc_free(owned_raw)
+        err.dlibc_set_errno(ty.ENOMEM)
+        return false
+    }
+    ptrs := ptrs_raw.cast<*mut u8>()
+    mut i: usize = 0
+    while i < count {
+        ptrs.add(i).write(src.add(i).read())
+        i = i.wrapping_add(usize(1))
+    }
+    ptrs.add(count).write(ffi.null_mut<u8>())
+    ENV_PTRS = ptrs
+    ENV_OWNED = owned_raw
+    ENV_LEN = count
+    ENV_CAP = cap
+    ENV_INIT = true
+    true
+}
+
+unsafe fn env_grow_locked() -> bool {
+    new_cap := ENV_CAP.wrapping_mul(usize(2))
+    new_ptrs_raw := alloc.dlibc_calloc(new_cap.wrapping_add(usize(1)), usize(8))
+    new_owned := alloc.dlibc_calloc(new_cap, usize(1))
+    if new_ptrs_raw.is_null() || new_owned.is_null() {
+        alloc.dlibc_free(new_ptrs_raw)
+        alloc.dlibc_free(new_owned)
+        err.dlibc_set_errno(ty.ENOMEM)
+        return false
+    }
+    local_memcpy(new_ptrs_raw, ENV_PTRS.cast<u8>().cast_const(), ENV_LEN.wrapping_add(usize(1)).wrapping_mul(usize(8)))
+    local_memcpy(new_owned, ENV_OWNED.cast_const(), ENV_LEN)
+    alloc.dlibc_free(ENV_PTRS.cast<u8>())
+    alloc.dlibc_free(ENV_OWNED)
+    ENV_PTRS = new_ptrs_raw.cast<*mut u8>()
+    ENV_OWNED = new_owned
+    ENV_CAP = new_cap
+    true
+}
+
+@export("dlibc_getenv")
+pub extern "C" fn dlibc_getenv(name: *const u8) -> *mut u8 {
+    if name.is_null() {
+        return ffi.null_mut<u8>()
+    }
+    unsafe {
+        if has_eq_or_empty(name) {
+            return ffi.null_mut<u8>()
+        }
+        name_len := local_strlen(name)
+        spin_lock(addr_of_mut(ENV_LOCK))
+        if ENV_INIT {
+            mut i: usize = 0
+            while i < ENV_LEN {
+                entry := ENV_PTRS.add(i).read()
+                if env_match_key(entry.cast_const(), name, name_len) {
+                    res := entry.byte_add(name_len.wrapping_add(usize(1)))
+                    spin_unlock(addr_of_mut(ENV_LOCK))
+                    return res
+                }
+                i = i.wrapping_add(usize(1))
+            }
+            spin_unlock(addr_of_mut(ENV_LOCK))
+            return ffi.null_mut<u8>()
+        }
+        spin_unlock(addr_of_mut(ENV_LOCK))
+
+        // Fast read-only path directly from OS environ before any mutation.
+        src := os.os_environ()
+        if src.is_null() {
+            return ffi.null_mut<u8>()
+        }
+        mut i: usize = 0
+        while true {
+            entry := src.add(i).read()
+            if entry.is_null() {
+                break
+            }
+            if env_match_key(entry.cast_const(), name, name_len) {
+                return entry.byte_add(name_len.wrapping_add(usize(1)))
+            }
+            i = i.wrapping_add(usize(1))
+        }
+        ffi.null_mut<u8>()
+    }
+}
+
+@export("dlibc_setenv")
+pub extern "C" fn dlibc_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32 {
+    unsafe {
+        if has_eq_or_empty(name) {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        val := if value.is_null() { c"".as_ptr().cast<u8>() } else { value }
+        name_len := local_strlen(name)
+        val_len := local_strlen(val)
+
+        spin_lock(addr_of_mut(ENV_LOCK))
+        if !env_ensure_init_locked() {
+            spin_unlock(addr_of_mut(ENV_LOCK))
+            return -1
+        }
+
+        mut found_idx := USIZE_MAX
+        mut i: usize = 0
+        while i < ENV_LEN {
+            entry := ENV_PTRS.add(i).read()
+            if env_match_key(entry.cast_const(), name, name_len) {
+                found_idx = i
+                break
+            }
+            i = i.wrapping_add(usize(1))
+        }
+        if found_idx != USIZE_MAX && overwrite == 0 {
+            spin_unlock(addr_of_mut(ENV_LOCK))
+            return 0
+        }
+
+        total := name_len.wrapping_add(usize(1)).wrapping_add(val_len).wrapping_add(usize(1))
+        buf := alloc.dlibc_malloc(total)
+        if buf.is_null() {
+            spin_unlock(addr_of_mut(ENV_LOCK))
+            return -1
+        }
+        local_memcpy(buf, name, name_len)
+        buf.byte_add(name_len).write(b'=')
+        local_memcpy(buf.byte_add(name_len.wrapping_add(usize(1))), val, val_len)
+        buf.byte_add(name_len.wrapping_add(usize(1)).wrapping_add(val_len)).write(u8(0))
+
+        if found_idx != USIZE_MAX {
+            if ENV_OWNED.byte_add(found_idx).read() != u8(0) {
+                alloc.dlibc_free(ENV_PTRS.add(found_idx).read())
+            }
+            ENV_PTRS.add(found_idx).write(buf)
+            ENV_OWNED.byte_add(found_idx).write(u8(1))
+        } else {
+            if ENV_LEN >= ENV_CAP && !env_grow_locked() {
+                alloc.dlibc_free(buf)
+                spin_unlock(addr_of_mut(ENV_LOCK))
+                return -1
+            }
+            ENV_PTRS.add(ENV_LEN).write(buf)
+            ENV_OWNED.byte_add(ENV_LEN).write(u8(1))
+            ENV_LEN = ENV_LEN.wrapping_add(usize(1))
+            ENV_PTRS.add(ENV_LEN).write(ffi.null_mut<u8>())
+        }
+        spin_unlock(addr_of_mut(ENV_LOCK))
+        0
+    }
+}
+
+@export("dlibc_unsetenv")
+pub extern "C" fn dlibc_unsetenv(name: *const u8) -> i32 {
+    unsafe {
+        if has_eq_or_empty(name) {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        name_len := local_strlen(name)
+        spin_lock(addr_of_mut(ENV_LOCK))
+        if !env_ensure_init_locked() {
+            spin_unlock(addr_of_mut(ENV_LOCK))
+            return -1
+        }
+        mut i: usize = 0
+        while i < ENV_LEN {
+            entry := ENV_PTRS.add(i).read()
+            if env_match_key(entry.cast_const(), name, name_len) {
+                if ENV_OWNED.byte_add(i).read() != u8(0) {
+                    alloc.dlibc_free(entry)
+                }
+                mut j := i
+                while j.wrapping_add(usize(1)) < ENV_LEN {
+                    ENV_PTRS.add(j).write(ENV_PTRS.add(j.wrapping_add(usize(1))).read())
+                    ENV_OWNED.byte_add(j).write(ENV_OWNED.byte_add(j.wrapping_add(usize(1))).read())
+                    j = j.wrapping_add(usize(1))
+                }
+                ENV_LEN = ENV_LEN.wrapping_sub(usize(1))
+                ENV_PTRS.add(ENV_LEN).write(ffi.null_mut<u8>())
+                ENV_OWNED.byte_add(ENV_LEN).write(u8(0))
+            } else {
+                i = i.wrapping_add(usize(1))
+            }
+        }
+        spin_unlock(addr_of_mut(ENV_LOCK))
+        0
+    }
+}
+
+@export("dlibc_putenv")
+pub extern "C" fn dlibc_putenv(str_p: *mut u8) -> i32 {
+    unsafe {
+        if str_p.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        mut eq_pos := USIZE_MAX
+        mut i: usize = 0
+        while true {
+            c := str_p.byte_add(i).read()
+            if c == u8(0) {
+                break
+            }
+            if c == b'=' {
+                eq_pos = i
+                break
+            }
+            i = i.wrapping_add(usize(1))
+        }
+        if eq_pos == usize(0) {
+            err.dlibc_set_errno(ty.EINVAL)
+            return -1
+        }
+        if eq_pos == USIZE_MAX {
+            return dlibc_unsetenv(str_p.cast_const())
+        }
+
+        spin_lock(addr_of_mut(ENV_LOCK))
+        if !env_ensure_init_locked() {
+            spin_unlock(addr_of_mut(ENV_LOCK))
+            return -1
+        }
+        mut found_idx := USIZE_MAX
+        mut idx: usize = 0
+        while idx < ENV_LEN {
+            entry := ENV_PTRS.add(idx).read()
+            if env_match_key(entry.cast_const(), str_p.cast_const(), eq_pos) {
+                found_idx = idx
+                break
+            }
+            idx = idx.wrapping_add(usize(1))
+        }
+        if found_idx != USIZE_MAX {
+            if ENV_OWNED.byte_add(found_idx).read() != u8(0) {
+                alloc.dlibc_free(ENV_PTRS.add(found_idx).read())
+            }
+            ENV_PTRS.add(found_idx).write(str_p)
+            ENV_OWNED.byte_add(found_idx).write(u8(0))
+        } else {
+            if ENV_LEN >= ENV_CAP && !env_grow_locked() {
+                spin_unlock(addr_of_mut(ENV_LOCK))
+                return -1
+            }
+            ENV_PTRS.add(ENV_LEN).write(str_p)
+            ENV_OWNED.byte_add(ENV_LEN).write(u8(0))
+            ENV_LEN = ENV_LEN.wrapping_add(usize(1))
+            ENV_PTRS.add(ENV_LEN).write(ffi.null_mut<u8>())
+        }
+        spin_unlock(addr_of_mut(ENV_LOCK))
+        0
+    }
+}
+
+unsafe fn current_envp_for_exec() -> *const *const u8 {
+    spin_lock(addr_of_mut(ENV_LOCK))
+    if ENV_INIT {
+        p := ENV_PTRS.cast<*const u8>().cast_const()
+        spin_unlock(addr_of_mut(ENV_LOCK))
+        return p
+    }
+    spin_unlock(addr_of_mut(ENV_LOCK))
+    os.os_environ().cast<*const u8>().cast_const()
+}
+
+@export("dlibc_system")
+pub extern "C" fn dlibc_system(command: *const u8) -> i32 {
+    if command.is_null() {
+        return 1
+    }
+    unsafe {
+        pid := os.os_fork()
+        if pid < 0 {
+            return -1
+        }
+        if pid == 0 {
+            sh := c"/bin/sh".as_ptr().cast<u8>()
+            flag := c"-c".as_ptr().cast<u8>()
+            mut argv: [*const u8; 4] = [sh, flag, command, ffi.null<u8>()]
+            envp := current_envp_for_exec()
+            _ := os.os_execve(sh, addr_of(argv[0]), envp)
+            os.os_exit(127)
+        }
+        mut status: i32 = 0
+        while true {
+            w := os.os_waitpid(pid, addr_of_mut(status), 0)
+            if w < 0 {
+                if err.dlibc_get_errno() == ty.EINTR {
+                    continue
+                }
+                return -1
+            }
+            break
+        }
+        status
+    }
+}
+
+// ============================================================================
+// Temporary files & directories: mkstemp / mkdtemp
+// ============================================================================
+
+unsafe fn randomize_suffix6(dst: *mut u8) -> bool {
+    mut rnd: [u8; 6] = [u8(0); 6]
+    got := os.os_getrandom(addr_of_mut(rnd[0]), usize(6), u32(0))
+    if got != isize(6) {
+        // Fallback mixing pid + clock_gettime if getrandom fails.
+        mut ts := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+        _ := os.os_clock_gettime(ty.CLOCK_REALTIME, addr_of_mut(ts))
+        mut mix := u64(os.os_getpid()).wrapping_mul(u64(0x9e3779b97f4a7c15)).bit_xor(ts.tv_nsec.cast_unsigned())
+        mut k: i32 = 0
+        while k < 6 {
+            mix = mix.wrapping_mul(u64(6364136223846793005)).wrapping_add(u64(1442695040888963407))
+            rnd[k] = u8(mix.shr(32).bit_and(u64(255)))
+            k = k.wrapping_add(1)
+        }
+    }
+    alphabet := c"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".as_ptr().cast<u8>()
+    mut i: i32 = 0
+    while i < 6 {
+        idx := usize(rnd[i] % u8(62))
+        dst.byte_add(usize(i)).write(alphabet.byte_add(idx).read())
+        i = i.wrapping_add(1)
+    }
+    true
+}
+
+@no_alloc
+unsafe fn validate_mktemp_suffix(tmpl: *mut u8) -> Option<*mut u8> {
+    if tmpl.is_null() {
+        return .None
+    }
+    n := local_strlen(tmpl.cast_const())
+    if n < usize(6) {
+        return .None
+    }
+    suf := tmpl.byte_add(n.wrapping_sub(usize(6)))
+    mut i: usize = 0
+    while i < usize(6) {
+        if suf.byte_add(i).read() != b'X' {
+            return .None
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    .Some(suf)
+}
+
+@export("dlibc_mkstemp")
+pub extern "C" fn dlibc_mkstemp(tmpl: *mut u8) -> i32 {
+    unsafe {
+        suf := match validate_mktemp_suffix(tmpl) {
+            .Some(p) => p,
+            .None => {
+                err.dlibc_set_errno(ty.EINVAL)
+                return -1
+            },
+        }
+        flags := ty.O_RDWR.bit_or(ty.O_CREAT).bit_or(ty.O_EXCL)
+        mut attempt: i32 = 0
+        while attempt < 128 {
+            _ := randomize_suffix6(suf)
+            fd := os.os_open(tmpl.cast_const(), flags, u32(384))
+            if fd >= 0 {
+                return fd
+            }
+            if err.dlibc_get_errno() != ty.EEXIST {
+                return -1
+            }
+            attempt = attempt.wrapping_add(1)
+        }
+        err.dlibc_set_errno(ty.EEXIST)
+        -1
+    }
+}
+
+@export("dlibc_mkdtemp")
+pub extern "C" fn dlibc_mkdtemp(tmpl: *mut u8) -> *mut u8 {
+    unsafe {
+        suf := match validate_mktemp_suffix(tmpl) {
+            .Some(p) => p,
+            .None => {
+                err.dlibc_set_errno(ty.EINVAL)
+                return ffi.null_mut<u8>()
+            },
+        }
+        mut attempt: i32 = 0
+        while attempt < 128 {
+            _ := randomize_suffix6(suf)
+            rc := os.os_mkdir(tmpl.cast_const(), u32(448))
+            if rc == 0 {
+                return tmpl
+            }
+            if err.dlibc_get_errno() != ty.EEXIST {
+                return ffi.null_mut<u8>()
+            }
+            attempt = attempt.wrapping_add(1)
+        }
+        err.dlibc_set_errno(ty.EEXIST)
+        ffi.null_mut<u8>()
+    }
+}
+
+// ============================================================================
+// realpath (cleans `.`, `..`, duplicate `/`, resolves relative to cwd, verifies stat)
+// ============================================================================
+
+const PATH_MAX_DLIBC: usize = 4096
+
+@no_alloc
+unsafe fn normalize_path_component(out: *mut u8, out_len: &mut usize, cap: usize, seg: *const u8, seg_len: usize) -> bool {
+    if seg_len == usize(0) {
+        return true
+    }
+    if seg_len == usize(1) && seg.read() == b'.' {
+        return true
+    }
+    if seg_len == usize(2) && seg.read() == b'.' && seg.byte_add(usize(1)).read() == b'.' {
+        if * out_len > usize(1) {
+            mut pos := * out_len
+            while pos > usize(1) && out.byte_add(pos.wrapping_sub(usize(1))).read() != b'/' {
+                pos = pos.wrapping_sub(usize(1))
+            }
+            if pos > usize(1) {
+                pos = pos.wrapping_sub(usize(1))
+            }
+            * out_len = pos
+            out.byte_add(pos).write(u8(0))
+        }
+        return true
+    }
+    need_slash := * out_len > usize(1)
+    extra := if need_slash { usize(1) } else { usize(0) }
+    if (* out_len).wrapping_add(extra).wrapping_add(seg_len).wrapping_add(usize(1)) > cap {
+        return false
+    }
+    if need_slash {
+        out.byte_add(* out_len).write(b'/')
+        * out_len = (* out_len).wrapping_add(usize(1))
+    }
+    mut i: usize = 0
+    while i < seg_len {
+        out.byte_add((* out_len).wrapping_add(i)).write(seg.byte_add(i).read())
+        i = i.wrapping_add(usize(1))
+    }
+    * out_len = (* out_len).wrapping_add(seg_len)
+    out.byte_add(* out_len).write(u8(0))
+    true
+}
+
+@no_alloc
+unsafe fn append_path_components(out: *mut u8, out_len: &mut usize, cap: usize, src: *const u8) -> bool {
+    mut i: usize = 0
+    while true {
+        while src.byte_add(i).read() == b'/' {
+            i = i.wrapping_add(usize(1))
+        }
+        if src.byte_add(i).read() == u8(0) {
+            break
+        }
+        start := i
+        while true {
+            c := src.byte_add(i).read()
+            if c == u8(0) || c == b'/' {
+                break
+            }
+            i = i.wrapping_add(usize(1))
+        }
+        if !normalize_path_component(out, out_len, cap, src.byte_add(start), i.wrapping_sub(start)) {
+            return false
+        }
+    }
+    true
+}
+
+@export("dlibc_realpath")
+pub extern "C" fn dlibc_realpath(path: *const u8, resolved_path: *mut u8) -> *mut u8 {
+    unsafe {
+        if path.is_null() {
+            err.dlibc_set_errno(ty.EINVAL)
+            return ffi.null_mut<u8>()
+        }
+        if path.read() == u8(0) {
+            err.dlibc_set_errno(ty.ENOENT)
+            return ffi.null_mut<u8>()
+        }
+        mut allocated := false
+        dst := if resolved_path.is_null() {
+            allocated = true
+            p := alloc.dlibc_malloc(PATH_MAX_DLIBC)
+            if p.is_null() {
+                return ffi.null_mut<u8>()
+            }
+            p
+        } else {
+            resolved_path
+        }
+
+        dst.write(b'/')
+        dst.byte_add(usize(1)).write(u8(0))
+        mut out_len: usize = 1
+
+        if path.read() != b'/' {
+            mut cwd_buf: [u8; 4096] = [u8(0); 4096]
+            got := os.os_getcwd(addr_of_mut(cwd_buf[0]), PATH_MAX_DLIBC)
+            if got.is_null() {
+                if allocated {
+                    alloc.dlibc_free(dst)
+                }
+                return ffi.null_mut<u8>()
+            }
+            if !append_path_components(dst, &mut out_len, PATH_MAX_DLIBC, addr_of(cwd_buf[0])) {
+                if allocated {
+                    alloc.dlibc_free(dst)
+                }
+                err.dlibc_set_errno(ty.ENAMETOOLONG)
+                return ffi.null_mut<u8>()
+            }
+        }
+        if !append_path_components(dst, &mut out_len, PATH_MAX_DLIBC, path) {
+            if allocated {
+                alloc.dlibc_free(dst)
+            }
+            err.dlibc_set_errno(ty.ENAMETOOLONG)
+            return ffi.null_mut<u8>()
+        }
+
+        mut st := ffi.zeroed<ty.DlibcStat>()
+        if os.os_stat(dst.cast_const(), addr_of_mut(st)) != 0 {
+            if allocated {
+                alloc.dlibc_free(dst)
+            }
+            return ffi.null_mut<u8>()
+        }
+        dst
+    }
+}

@@ -1,0 +1,588 @@
+capability unsafe
+
+import sys
+import ..types as ty
+import ..errno as err
+
+// Pure Dunder Linux OS backend via sys.linux_syscall (zero libc imports).
+// All syscall numbers are ARM64-canonical; Dunder's x86_64 backend translates
+// the core 53-entry table automatically (helpers prefer those portable syscalls).
+// Zero heap allocations at runtime; @no_alloc is omitted because Dunder 2.7.4's
+// stdlib/sys.ddr does not annotate linux_syscall/envp as @no_alloc.
+
+const AT_FDCWD: i64 = -100
+const AT_SYMLINK_NOFOLLOW: i64 = 0x100
+const AT_REMOVEDIR: i64 = 0x200
+const TCGETS: i64 = 0x5401
+const LINUX_SIGCHLD: i64 = 17
+
+const SYS_GETCWD: i64 = 17
+const SYS_DUP3: i64 = 24
+const SYS_FCNTL: i64 = 25
+const SYS_IOCTL: i64 = 29
+const SYS_MKDIRAT: i64 = 34
+const SYS_UNLINKAT: i64 = 35
+const SYS_SYMLINKAT: i64 = 36
+const SYS_LINKAT: i64 = 37
+const SYS_RENAMEAT: i64 = 38
+const SYS_TRUNCATE: i64 = 45
+const SYS_FTRUNCATE: i64 = 46
+const SYS_FACCESSAT: i64 = 48
+const SYS_CHDIR: i64 = 49
+const SYS_FCHMODAT: i64 = 53
+const SYS_OPENAT: i64 = 56
+const SYS_CLOSE: i64 = 57
+const SYS_PIPE2: i64 = 59
+const SYS_GETDENTS64: i64 = 61
+const SYS_LSEEK: i64 = 62
+const SYS_READ: i64 = 63
+const SYS_WRITE: i64 = 64
+const SYS_PPOLL: i64 = 73
+const SYS_READLINKAT: i64 = 78
+const SYS_NEWFSTATAT: i64 = 79
+const SYS_FSTAT: i64 = 80
+const SYS_FSYNC: i64 = 82
+const SYS_EXIT_GROUP: i64 = 94
+const SYS_NANOSLEEP: i64 = 101
+const SYS_CLOCK_GETTIME: i64 = 113
+const SYS_CLOCK_GETRES: i64 = 114
+const SYS_SCHED_YIELD: i64 = 124
+const SYS_KILL: i64 = 129
+const SYS_UMASK: i64 = 166
+const SYS_GETTIMEOFDAY: i64 = 169
+const SYS_GETPID: i64 = 172
+const SYS_GETPPID: i64 = 173
+const SYS_GETUID: i64 = 174
+const SYS_GETEUID: i64 = 175
+const SYS_GETGID: i64 = 176
+const SYS_GETEGID: i64 = 177
+const SYS_GETTID: i64 = 178
+const SYS_MUNMAP: i64 = 215
+const SYS_CLONE: i64 = 220
+const SYS_EXECVE: i64 = 221
+const SYS_MMAP: i64 = 222
+const SYS_MPROTECT: i64 = 226
+const SYS_WAIT4: i64 = 260
+const SYS_GETRANDOM: i64 = 278
+
+@cfg(arch = "arm64")
+@repr(C)
+struct LinuxStat {
+    st_dev: u64,
+    st_ino: u64,
+    st_mode: u32,
+    st_nlink: u32,
+    st_uid: u32,
+    st_gid: u32,
+    st_rdev: u64,
+    pad1: u64,
+    st_size: i64,
+    st_blksize: i32,
+    pad2: i32,
+    st_blocks: i64,
+    st_atim: ty.Timespec,
+    st_mtim: ty.Timespec,
+    st_ctim: ty.Timespec,
+    unused0: i32,
+    unused1: i32,
+}
+
+@cfg(arch = "x86_64")
+@repr(C)
+struct LinuxStat {
+    st_dev: u64,
+    st_ino: u64,
+    st_nlink: u64,
+    st_mode: u32,
+    st_uid: u32,
+    st_gid: u32,
+    pad0: i32,
+    st_rdev: u64,
+    st_size: i64,
+    st_blksize: i64,
+    st_blocks: i64,
+    st_atim: ty.Timespec,
+    st_mtim: ty.Timespec,
+    st_ctim: ty.Timespec,
+    unused0: i64,
+    unused1: i64,
+    unused2: i64,
+}
+
+@repr(C)
+struct LinuxDir {
+    fd: i32,
+    pos: i32,
+    end: i32,
+    pad: i32,
+    buf: [u8; 4080],
+}
+
+fn sc_ret_i64(ret: i64) -> i64 {
+    if ret < 0 && ret >= -4095 {
+        err.dlibc_set_errno(i32(-ret))
+        return -1
+    }
+    ret
+}
+
+fn sc_ret_i32(ret: i64) -> i32 {
+    if ret < 0 && ret >= -4095 {
+        err.dlibc_set_errno(i32(-ret))
+        return -1
+    }
+    i32(ret)
+}
+
+fn sc_ret_isize(ret: i64) -> isize {
+    if ret < 0 && ret >= -4095 {
+        err.dlibc_set_errno(i32(-ret))
+        return isize(-1)
+    }
+    isize(ret)
+}
+
+@cfg(arch = "arm64")
+fn zero_linux_stat() -> LinuxStat {
+    LinuxStat {
+        st_dev: 0,
+        st_ino: 0,
+        st_mode: 0,
+        st_nlink: 0,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        pad1: 0,
+        st_size: 0,
+        st_blksize: 0,
+        pad2: 0,
+        st_blocks: 0,
+        st_atim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        st_mtim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        st_ctim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        unused0: 0,
+        unused1: 0,
+    }
+}
+
+@cfg(arch = "x86_64")
+fn zero_linux_stat() -> LinuxStat {
+    LinuxStat {
+        st_dev: 0,
+        st_ino: 0,
+        st_nlink: 0,
+        st_mode: 0,
+        st_uid: 0,
+        st_gid: 0,
+        pad0: 0,
+        st_rdev: 0,
+        st_size: 0,
+        st_blksize: 0,
+        st_blocks: 0,
+        st_atim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        st_mtim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        st_ctim: ty.Timespec { tv_sec: 0, tv_nsec: 0 },
+        unused0: 0,
+        unused1: 0,
+        unused2: 0,
+    }
+}
+
+fn copy_linux_stat(src: &LinuxStat, dst: *mut ty.DlibcStat) {
+    unsafe {
+        dst.st_dev = src.st_dev
+        dst.st_ino = src.st_ino
+        dst.st_mode = src.st_mode
+        dst.st_nlink = u32(src.st_nlink)
+        dst.st_uid = src.st_uid
+        dst.st_gid = src.st_gid
+        dst.st_rdev = src.st_rdev
+        dst.st_size = src.st_size
+        dst.st_blksize = i64(src.st_blksize)
+        dst.st_blocks = src.st_blocks
+        dst.st_atim = src.st_atim
+        dst.st_mtim = src.st_mtim
+        dst.st_ctim = src.st_ctim
+    }
+}
+
+pub unsafe fn os_read(fd: i32, buf: *mut u8, count: usize) -> isize {
+    sc_ret_isize(sys.linux_syscall(SYS_READ, i64(fd), i64(buf.addr().cast_signed()), i64(count.cast_signed()), 0, 0, 0))
+}
+
+pub unsafe fn os_write(fd: i32, buf: *const u8, count: usize) -> isize {
+    sc_ret_isize(sys.linux_syscall(SYS_WRITE, i64(fd), i64(buf.addr().cast_signed()), i64(count.cast_signed()), 0, 0, 0))
+}
+
+pub unsafe fn os_open(path: *const u8, flags: i32, mode: u32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_OPENAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(flags), i64(mode), 0, 0))
+}
+
+pub unsafe fn os_close(fd: i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_CLOSE, i64(fd), 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_lseek(fd: i32, offset: i64, whence: i32) -> i64 {
+    sc_ret_i64(sys.linux_syscall(SYS_LSEEK, i64(fd), offset, i64(whence), 0, 0, 0))
+}
+
+pub unsafe fn os_unlink(path: *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_UNLINKAT, AT_FDCWD, i64(path.addr().cast_signed()), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_rename(old_path: *const u8, new_path: *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_RENAMEAT, AT_FDCWD, i64(old_path.addr().cast_signed()), AT_FDCWD, i64(new_path.addr().cast_signed()), 0, 0))
+}
+
+pub unsafe fn os_mkdir(path: *const u8, mode: u32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_MKDIRAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(mode), 0, 0, 0))
+}
+
+pub unsafe fn os_rmdir(path: *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_UNLINKAT, AT_FDCWD, i64(path.addr().cast_signed()), AT_REMOVEDIR, 0, 0, 0))
+}
+
+pub unsafe fn os_chdir(path: *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_CHDIR, i64(path.addr().cast_signed()), 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_getcwd(buf: *mut u8, size: usize) -> *mut u8 {
+    null_p: *mut u8 = ptr(0).cast<u8>().cast_mut()
+    r := sys.linux_syscall(SYS_GETCWD, i64(buf.addr().cast_signed()), i64(size.cast_signed()), 0, 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return null_p
+    }
+    buf
+}
+
+pub unsafe fn os_dup(oldfd: i32) -> i32 {
+    // Use fcntl(F_DUPFD, 0) because it is supported on both arm64-linux and x86_64-linux.
+    os_fcntl(oldfd, ty.F_DUPFD, 0)
+}
+
+pub unsafe fn os_dup2(oldfd: i32, newfd: i32) -> i32 {
+    if oldfd == newfd {
+        if os_fcntl(oldfd, ty.F_GETFD, 0) < 0 {
+            return -1
+        }
+        return newfd
+    }
+    sc_ret_i32(sys.linux_syscall(SYS_DUP3, i64(oldfd), i64(newfd), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_pipe(fds: *mut i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_PIPE2, i64(fds.addr().cast_signed()), 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_FCNTL, i64(fd), i64(cmd), arg, 0, 0, 0))
+}
+
+pub unsafe fn os_access(path: *const u8, mode: i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_FACCESSAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(mode), 0, 0, 0))
+}
+
+pub unsafe fn os_chmod(path: *const u8, mode: u32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_FCHMODAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(mode), 0, 0, 0))
+}
+
+pub unsafe fn os_truncate(path: *const u8, length: i64) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_TRUNCATE, i64(path.addr().cast_signed()), length, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_ftruncate(fd: i32, length: i64) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_FTRUNCATE, i64(fd), length, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> isize {
+    sc_ret_isize(sys.linux_syscall(SYS_READLINKAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(buf.addr().cast_signed()), i64(bufsiz.cast_signed()), 0, 0))
+}
+
+pub unsafe fn os_symlink(target: *const u8, linkpath: *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_SYMLINKAT, i64(target.addr().cast_signed()), AT_FDCWD, i64(linkpath.addr().cast_signed()), 0, 0, 0))
+}
+
+pub unsafe fn os_link(oldpath: *const u8, newpath: *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_LINKAT, AT_FDCWD, i64(oldpath.addr().cast_signed()), AT_FDCWD, i64(newpath.addr().cast_signed()), 0, 0))
+}
+
+pub unsafe fn os_fsync(fd: i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_FSYNC, i64(fd), 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_isatty(fd: i32) -> i32 {
+    mut term: [u8; 64] = [0; 64]
+    r := sys.linux_syscall(SYS_IOCTL, i64(fd), TCGETS, i64(addr_of(&mut term[0]).addr().cast_signed()), 0, 0, 0)
+    if r == 0 {
+        return 1
+    }
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+    }
+    0
+}
+
+pub unsafe fn os_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 {
+    r := sys.linux_syscall(SYS_MMAP, i64(addr.addr().cast_signed()), i64(len.cast_signed()), i64(prot), i64(flags), i64(fd), offset)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return ptr(ty.MAP_FAILED_ADDR).cast<u8>().cast_mut()
+    }
+    ptr(r.cast_unsigned()).cast<u8>().cast_mut()
+}
+
+pub unsafe fn os_munmap(addr: *mut u8, len: usize) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_MUNMAP, i64(addr.addr().cast_signed()), i64(len.cast_signed()), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_MPROTECT, i64(addr.addr().cast_signed()), i64(len.cast_signed()), i64(prot), 0, 0, 0))
+}
+
+pub unsafe fn os_getpid() -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_getppid() -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_GETPPID, 0, 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_getuid() -> u32 {
+    r := sys.linux_syscall(SYS_GETUID, 0, 0, 0, 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return u32(0xffffffff)
+    }
+    u32(r)
+}
+
+pub unsafe fn os_geteuid() -> u32 {
+    r := sys.linux_syscall(SYS_GETEUID, 0, 0, 0, 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return u32(0xffffffff)
+    }
+    u32(r)
+}
+
+pub unsafe fn os_getgid() -> u32 {
+    r := sys.linux_syscall(SYS_GETGID, 0, 0, 0, 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return u32(0xffffffff)
+    }
+    u32(r)
+}
+
+pub unsafe fn os_getegid() -> u32 {
+    r := sys.linux_syscall(SYS_GETEGID, 0, 0, 0, 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return u32(0xffffffff)
+    }
+    u32(r)
+}
+
+pub unsafe fn os_kill(pid: i32, sig: i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_KILL, i64(pid), i64(sig), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_exit(status: i32) {
+    _ := sys.linux_syscall(SYS_EXIT_GROUP, i64(status), 0, 0, 0, 0, 0)
+}
+
+pub unsafe fn os_waitpid(pid: i32, status: *mut i32, options: i32) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_WAIT4, i64(pid), i64(status.addr().cast_signed()), i64(options), 0, 0, 0))
+}
+
+pub unsafe fn os_fork() -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_EXECVE, i64(path.addr().cast_signed()), i64(argv.addr().cast_signed()), i64(envp.addr().cast_signed()), 0, 0, 0))
+}
+
+pub unsafe fn os_stat(path: *const u8, out: *mut ty.DlibcStat) -> i32 {
+    mut st := zero_linux_stat()
+    rc := sc_ret_i32(sys.linux_syscall(SYS_NEWFSTATAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(addr_of(&mut st).addr().cast_signed()), 0, 0, 0))
+    if rc == 0 {
+        copy_linux_stat(&st, out)
+    }
+    rc
+}
+
+pub unsafe fn os_fstat(fd: i32, out: *mut ty.DlibcStat) -> i32 {
+    mut st := zero_linux_stat()
+    rc := sc_ret_i32(sys.linux_syscall(SYS_FSTAT, i64(fd), i64(addr_of(&mut st).addr().cast_signed()), 0, 0, 0, 0))
+    if rc == 0 {
+        copy_linux_stat(&st, out)
+    }
+    rc
+}
+
+pub unsafe fn os_lstat(path: *const u8, out: *mut ty.DlibcStat) -> i32 {
+    mut st := zero_linux_stat()
+    rc := sc_ret_i32(sys.linux_syscall(SYS_NEWFSTATAT, AT_FDCWD, i64(path.addr().cast_signed()), i64(addr_of(&mut st).addr().cast_signed()), AT_SYMLINK_NOFOLLOW, 0, 0))
+    if rc == 0 {
+        copy_linux_stat(&st, out)
+    }
+    rc
+}
+
+pub unsafe fn os_clock_gettime(clk_id: i32, tp: *mut ty.Timespec) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_CLOCK_GETTIME, i64(clk_id), i64(tp.addr().cast_signed()), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_clock_getres(clk_id: i32, res: *mut ty.Timespec) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_CLOCK_GETRES, i64(clk_id), i64(res.addr().cast_signed()), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_nanosleep(req: *const ty.Timespec, rem: *mut ty.Timespec) -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_NANOSLEEP, i64(req.addr().cast_signed()), i64(rem.addr().cast_signed()), 0, 0, 0, 0))
+}
+
+pub unsafe fn os_gettimeofday(tv: *mut ty.Timeval, tz: *mut u8) -> i32 {
+    r := sys.linux_syscall(SYS_GETTIMEOFDAY, i64(tv.addr().cast_signed()), i64(tz.addr().cast_signed()), 0, 0, 0, 0)
+    if r == -38 {
+        // Fallback via clock_gettime (available on both arm64 and x86_64).
+        mut ts := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+        rc := os_clock_gettime(ty.CLOCK_REALTIME, addr_of(&mut ts))
+        if rc == 0 && !tv.is_null() {
+            tv.tv_sec = ts.tv_sec
+            tv.tv_usec = ts.tv_nsec / 1000
+        }
+        return rc
+    }
+    sc_ret_i32(r)
+}
+
+pub unsafe fn os_getrandom(buf: *mut u8, len: usize, flags: u32) -> isize {
+    sc_ret_isize(sys.linux_syscall(SYS_GETRANDOM, i64(buf.addr().cast_signed()), i64(len.cast_signed()), i64(flags), 0, 0, 0))
+}
+
+pub unsafe fn os_poll(fds: *mut ty.Pollfd, nfds: usize, timeout_ms: i32) -> i32 {
+    mut ts := ty.Timespec { tv_sec: 0, tv_nsec: 0 }
+    mut ts_addr: i64 = 0
+    if timeout_ms >= 0 {
+        ms := i64(timeout_ms)
+        ts.tv_sec = ms / 1000
+        ts.tv_nsec = (ms % 1000).wrapping_mul(1000000)
+        ts_addr = i64(addr_of(&mut ts).addr().cast_signed())
+    }
+    sc_ret_i32(sys.linux_syscall(SYS_PPOLL, i64(fds.addr().cast_signed()), i64(nfds.cast_signed()), ts_addr, 0, 0, 0))
+}
+
+pub unsafe fn os_umask(mask: u32) -> u32 {
+    r := sys.linux_syscall(SYS_UMASK, i64(mask), 0, 0, 0, 0, 0)
+    if r < 0 && r >= -4095 {
+        err.dlibc_set_errno(i32(-r))
+        return u32(0)
+    }
+    u32(r)
+}
+
+pub unsafe fn os_environ() -> *mut *mut u8 {
+    sys.envp().cast<*mut u8>().cast_mut()
+}
+
+pub unsafe fn os_thread_id() -> u64 {
+    mut tid := sys.linux_syscall(SYS_GETTID, 0, 0, 0, 0, 0, 0)
+    if tid <= 0 {
+        tid = sys.linux_syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0)
+    }
+    if tid < 0 {
+        return u64(0)
+    }
+    tid.cast_unsigned()
+}
+
+pub unsafe fn os_yield() -> i32 {
+    sc_ret_i32(sys.linux_syscall(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0))
+}
+
+pub unsafe fn os_open_dir(path: *const u8) -> *mut u8 {
+    null_p: *mut u8 = ptr(0).cast<u8>().cast_mut()
+    flags := ty.O_RDONLY.bit_or(ty.O_DIRECTORY).bit_or(ty.O_CLOEXEC)
+    fd := os_open(path, flags, u32(0))
+    if fd < 0 {
+        return null_p
+    }
+    page := os_mmap(null_p, usize(4096), ty.PROT_READ.bit_or(ty.PROT_WRITE), ty.MAP_PRIVATE.bit_or(ty.MAP_ANON), -1, 0)
+    if page.addr() == ty.MAP_FAILED_ADDR {
+        _ := os_close(fd)
+        return null_p
+    }
+    d := page.cast<LinuxDir>()
+    d.fd = fd
+    d.pos = 0
+    d.end = 0
+    d.pad = 0
+    page
+}
+
+pub unsafe fn os_read_dir(dirp: *mut u8, out: *mut ty.DlibcDirent) -> i32 {
+    if dirp.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return -1
+    }
+    d := dirp.cast<LinuxDir>()
+    if d.pos >= d.end {
+        buf_ptr := addr_of_mut(d.buf[0])
+        n := sys.linux_syscall(SYS_GETDENTS64, i64(d.fd), i64(buf_ptr.addr().cast_signed()), 4080, 0, 0, 0)
+        if n < 0 && n >= -4095 {
+            err.dlibc_set_errno(i32(-n))
+            return -1
+        }
+        if n == 0 {
+            return 0
+        }
+        d.pos = 0
+        d.end = i32(n)
+    }
+    // linux_dirent64 layout: 0=d_ino(u64), 8=d_off(i64), 16=d_reclen(u16), 18=d_type(u8), 19=d_name[]
+    base := addr_of(&d.buf[0]).byte_add(usize(d.pos))
+    ino := base.cast<u64>().read_unaligned()
+    off := base.byte_add(usize(8)).cast<i64>().read_unaligned()
+    reclen := base.byte_add(usize(16)).cast<u16>().read_unaligned()
+    dtype := base.byte_add(usize(18)).read()
+    d.pos = d.pos.wrapping_add(i32(reclen))
+
+    out.d_ino = ino
+    out.d_off = off
+    out.d_reclen = reclen
+    out.d_type = dtype
+    out.d_pad = 0
+    name_src := base.byte_add(usize(19))
+    name_dst := addr_of_mut(out.d_name[0])
+    mut max_len := i32(reclen).wrapping_sub(19)
+    if max_len > 255 {
+        max_len = 255
+    }
+    if max_len < 0 {
+        max_len = 0
+    }
+    mut i: i32 = 0
+    while i < max_len {
+        b := name_src.byte_add(usize(i)).read()
+        name_dst.byte_add(usize(i)).write(b)
+        if b == 0 {
+            return 1
+        }
+        i = i.wrapping_add(1)
+    }
+    name_dst.byte_add(usize(i)).write(0)
+    1
+}
+
+pub unsafe fn os_close_dir(dirp: *mut u8) -> i32 {
+    if dirp.is_null() {
+        err.dlibc_set_errno(ty.EBADF)
+        return -1
+    }
+    d := dirp.cast<LinuxDir>()
+    fd := d.fd
+    _ := os_munmap(dirp, usize(4096))
+    os_close(fd)
+}

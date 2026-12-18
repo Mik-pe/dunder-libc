@@ -1,0 +1,515 @@
+capability unsafe
+
+import std.ffi as ffi
+import ..src.alloc as alloc
+import ..src.errno as err
+import ..src.getopt as getopt
+import ..src.os.mod as os
+import ..src.search as search
+import ..src.stdlib as stdlib
+import ..src.types as ty
+
+unsafe fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    if a.is_null() || b.is_null() {
+        return a.addr() == b.addr()
+    }
+    mut i: usize = 0
+    while true {
+        ca := a.byte_add(i).read()
+        cb := b.byte_add(i).read()
+        if ca != cb {
+            return false
+        }
+        if ca == u8(0) {
+            return true
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    false
+}
+
+extern "C" fn cmp_i32_asc(a: *const u8, b: *const u8) -> i32 {
+    unsafe {
+        va := a.cast<i32>().read()
+        vb := b.cast<i32>().read()
+        if va < vb { return -1 }
+        if va > vb { return 1 }
+        0
+    }
+}
+
+extern "C" fn cmp_i32_dir(a: *const u8, b: *const u8, arg: *mut u8) -> i32 {
+    unsafe {
+        dir := arg.cast<i32>().read()
+        va := a.cast<i32>().read()
+        vb := b.cast<i32>().read()
+        mut c: i32 = 0
+        if va < vb { c = -1 } else if va > vb { c = 1 }
+        if dir < 0 { 0.wrapping_sub(c) } else { c }
+    }
+}
+
+extern "C" fn cmp_cstr_ptr(a: *const u8, b: *const u8) -> i32 {
+    unsafe {
+        mut i: usize = 0
+        while true {
+            ca := a.byte_add(i).read()
+            cb := b.byte_add(i).read()
+            if ca != cb {
+                return i32(ca).wrapping_sub(i32(cb))
+            }
+            if ca == u8(0) {
+                return 0
+            }
+            i = i.wrapping_add(usize(1))
+        }
+        0
+    }
+}
+
+static mut TWALK_COUNT: i32 = 0
+
+extern "C" fn twalk_counter(nodep: *const u8, which: i32, depth: i32) {
+    _ := nodep
+    _ := depth
+    if which == search.DLIBC_POSTORDER || which == search.DLIBC_LEAF {
+        unsafe {
+            TWALK_COUNT = TWALK_COUNT.wrapping_add(1)
+        }
+    }
+}
+
+@test fn alloc_basic_calloc_realloc_aligned_and_coalesce() {
+    unsafe {
+        // malloc(0) returns a valid freeable pointer; free(NULL) is safe.
+        alloc.dlibc_free(ffi.null_mut<u8>())
+        p0 := alloc.dlibc_malloc(usize(0))
+        assert(!p0.is_null())
+        assert(p0.addr().bit_and(usize(15)) == usize(0))
+        alloc.dlibc_free(p0)
+
+        // calloc zeroes memory and rejects overflow with ENOMEM.
+        err.dlibc_set_errno(0)
+        ov := alloc.dlibc_calloc(usize(0xffffffffffffffff), usize(2))
+        assert(ov.is_null())
+        assert(err.dlibc_get_errno() == ty.ENOMEM)
+
+        // Dirty a block, free it, calloc same size -> must be zeroed!
+        d := alloc.dlibc_malloc(usize(64))
+        assert(!d.is_null())
+        mut i: usize = 0
+        while i < usize(64) {
+            d.byte_add(i).write(u8(0xaa))
+            i = i.wrapping_add(usize(1))
+        }
+        alloc.dlibc_free(d)
+
+        z := alloc.dlibc_calloc(usize(8), usize(8))
+        assert(!z.is_null())
+        assert(z.addr().bit_and(usize(15)) == usize(0))
+        i = usize(0)
+        while i < usize(64) {
+            assert(z.byte_add(i).read() == u8(0))
+            i = i.wrapping_add(usize(1))
+        }
+        alloc.dlibc_free(z)
+
+        // Coalescing stress: allocate 3 adjacent blocks, free all, allocate combined size.
+        a := alloc.dlibc_malloc(usize(256))
+        b := alloc.dlibc_malloc(usize(256))
+        c := alloc.dlibc_malloc(usize(256))
+        assert(!a.is_null() && !b.is_null() && !c.is_null())
+        alloc.dlibc_free(a)
+        alloc.dlibc_free(c)
+        alloc.dlibc_free(b)
+        big := alloc.dlibc_malloc(usize(700))
+        assert(!big.is_null())
+        assert(big.addr() == a.addr())
+        alloc.dlibc_free(big)
+
+        // realloc(NULL, n), grow preserving content, shrink, realloc(p, 0) frees and returns NULL.
+        mut r := alloc.dlibc_realloc(ffi.null_mut<u8>(), usize(32))
+        assert(!r.is_null())
+        i = usize(0)
+        while i < usize(32) {
+            r.byte_add(i).write(u8(i.wrapping_add(usize(1))))
+            i = i.wrapping_add(usize(1))
+        }
+        r = alloc.dlibc_realloc(r, usize(4096))
+        assert(!r.is_null())
+        i = usize(0)
+        while i < usize(32) {
+            assert(r.byte_add(i).read() == u8(i.wrapping_add(usize(1))))
+            i = i.wrapping_add(usize(1))
+        }
+        // Grow from arena to large mmap (>128 KiB) and verify contents preserved.
+        r = alloc.dlibc_realloc(r, usize(200000))
+        assert(!r.is_null())
+        i = usize(0)
+        while i < usize(32) {
+            assert(r.byte_add(i).read() == u8(i.wrapping_add(usize(1))))
+            i = i.wrapping_add(usize(1))
+        }
+        r = alloc.dlibc_realloc(r, usize(0))
+        assert(r.is_null())
+
+        // aligned_alloc and posix_memalign.
+        al64 := alloc.dlibc_aligned_alloc(usize(64), usize(128))
+        assert(!al64.is_null())
+        assert(al64.addr().bit_and(usize(63)) == usize(0))
+        al64.byte_add(usize(127)).write(u8(0x5a))
+        assert(al64.byte_add(usize(127)).read() == u8(0x5a))
+        alloc.dlibc_free(al64)
+
+        al4k := alloc.dlibc_aligned_alloc(usize(4096), usize(8192))
+        assert(!al4k.is_null())
+        assert(al4k.addr().bit_and(usize(4095)) == usize(0))
+        alloc.dlibc_free(al4k)
+
+        err.dlibc_set_errno(0)
+        assert(alloc.dlibc_aligned_alloc(usize(3), usize(16)).is_null())
+        assert(err.dlibc_get_errno() == ty.EINVAL)
+
+        mut pm := ffi.null_mut<u8>()
+        assert(alloc.dlibc_posix_memalign(addr_of_mut(pm), usize(256), usize(100)) == 0)
+        assert(!pm.is_null())
+        assert(pm.addr().bit_and(usize(255)) == usize(0))
+        alloc.dlibc_free(pm)
+        assert(alloc.dlibc_posix_memalign(addr_of_mut(pm), usize(12), usize(16)) == ty.EINVAL)
+
+        // reallocarray overflow.
+        err.dlibc_set_errno(0)
+        assert(alloc.dlibc_reallocarray(ffi.null_mut<u8>(), usize(0xffffffffffffffff), usize(4)).is_null())
+        assert(err.dlibc_get_errno() == ty.ENOMEM)
+    }
+}
+
+@test fn alloc_stress_many_sizes() {
+    unsafe {
+        mut ptrs: [*mut u8; 128] = [ffi.null_mut<u8>(); 128]
+        mut i: i32 = 0
+        while i < 128 {
+            sz := usize(i.wrapping_mul(19).wrapping_add(7))
+            p := alloc.dlibc_malloc(sz)
+            assert(!p.is_null())
+            assert(p.addr().bit_and(usize(15)) == usize(0))
+            p.write(u8(i.bit_and(255)))
+            ptrs[i] = p
+            i = i.wrapping_add(1)
+        }
+        // Free even indices, verify odd, then reallocate and free all.
+        i = 0
+        while i < 128 {
+            if i.bit_and(1) == 0 {
+                alloc.dlibc_free(ptrs[i])
+                ptrs[i] = ffi.null_mut<u8>()
+            }
+            i = i.wrapping_add(1)
+        }
+        i = 1
+        while i < 128 {
+            assert(ptrs[i].read() == u8(i.bit_and(255)))
+            alloc.dlibc_free(ptrs[i])
+            i = i.wrapping_add(2)
+        }
+    }
+}
+
+@test fn stdlib_strtol_strtoul_and_arithmetic() {
+    unsafe {
+        mut endp := ffi.null_mut<u8>()
+        assert(stdlib.dlibc_atoi(c"  -42xyz".as_ptr().cast<u8>()) == -42)
+        assert(stdlib.dlibc_atol(c"123456789012".as_ptr().cast<u8>()) == i64(123456789012))
+        assert(stdlib.dlibc_strtol(c"  0xff!".as_ptr().cast<u8>(), addr_of_mut(endp), 0) == i64(255))
+        assert(endp.read() == b'!')
+        assert(stdlib.dlibc_strtol(c"077".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 0) == i64(63))
+        assert(stdlib.dlibc_strtol(c"-1010".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 2) == i64(-10))
+        assert(stdlib.dlibc_strtol(c"zz".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 36) == i64(1295))
+
+        // ERANGE on signed overflow & underflow
+        err.dlibc_set_errno(0)
+        assert(stdlib.dlibc_strtoll(c"99999999999999999999999".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 10) == i64(0x7fffffffffffffff))
+        assert(err.dlibc_get_errno() == ty.ERANGE)
+        err.dlibc_set_errno(0)
+        assert(stdlib.dlibc_strtoll(c"-99999999999999999999999".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 10) == u64(0x8000000000000000).cast_signed())
+        assert(err.dlibc_get_errno() == ty.ERANGE)
+
+        // Exact INT64_MIN fits without ERANGE.
+        err.dlibc_set_errno(0)
+        assert(stdlib.dlibc_strtoll(c"-9223372036854775808".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 10) == u64(0x8000000000000000).cast_signed())
+        assert(err.dlibc_get_errno() == 0)
+
+        // Unsigned overflow & negative wrap
+        err.dlibc_set_errno(0)
+        assert(stdlib.dlibc_strtoull(c"18446744073709551615".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 10) == u64(0xffffffffffffffff))
+        assert(err.dlibc_get_errno() == 0)
+        err.dlibc_set_errno(0)
+        assert(stdlib.dlibc_strtoull(c"18446744073709551616".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 10) == u64(0xffffffffffffffff))
+        assert(err.dlibc_get_errno() == ty.ERANGE)
+        assert(stdlib.dlibc_strtoull(c"-1".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 10) == u64(0xffffffffffffffff))
+
+        // Invalid base -> EINVAL
+        err.dlibc_set_errno(0)
+        assert(stdlib.dlibc_strtol(c"10".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>(), 1) == i64(0))
+        assert(err.dlibc_get_errno() == ty.EINVAL)
+
+        // abs / div
+        assert(stdlib.dlibc_abs(-7) == 7)
+        assert(stdlib.dlibc_labs(i64(-123456)) == i64(123456))
+        d := stdlib.dlibc_div(-17, 5)
+        assert(d.quot == -3 && d.rem == -2)
+        ld := stdlib.dlibc_ldiv(i64(100), i64(7))
+        assert(ld.quot == i64(14) && ld.rem == i64(2))
+
+        // PRNG deterministic
+        stdlib.dlibc_srand(u32(42))
+        r1 := stdlib.dlibc_rand()
+        r2 := stdlib.dlibc_rand()
+        stdlib.dlibc_srand(u32(42))
+        assert(stdlib.dlibc_rand() == r1)
+        assert(stdlib.dlibc_rand() == r2)
+        mut seed: u32 = u32(123)
+        rr := stdlib.dlibc_rand_r(addr_of_mut(seed))
+        assert(rr >= 0)
+    }
+}
+
+@test fn stdlib_strtod_decimal_hex_special_and_erange() {
+    unsafe {
+        mut endp := ffi.null_mut<u8>()
+        v0 := stdlib.dlibc_strtod(c"  3.141592653589793rest".as_ptr().cast<u8>(), addr_of_mut(endp))
+        assert(v0.to_u64_bits() == 3.141592653589793.to_u64_bits())
+        assert(endp.read() == b'r')
+
+        // Negative zero
+        nz := stdlib.dlibc_strtod(c"-0.0".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(nz.to_u64_bits() == u64(0x8000000000000000))
+
+        // Exact hex float 0x1.fp+3 == 15.5
+        hx := stdlib.dlibc_strtod(c"0x1.fp+3".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(hx == 15.5)
+
+        // Subnormal 5e-324 (smallest positive IEEE-754 binary64)
+        sub := stdlib.dlibc_strtod(c"5e-324".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(sub.to_u64_bits() == u64(1))
+
+        // Overflow -> +inf + ERANGE
+        err.dlibc_set_errno(0)
+        ov := stdlib.dlibc_strtod(c"1e400".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(ov.is_infinite() && !ov.is_sign_negative())
+        assert(err.dlibc_get_errno() == ty.ERANGE)
+
+        // Underflow -> 0.0 + ERANGE
+        err.dlibc_set_errno(0)
+        uf := stdlib.dlibc_strtod(c"1e-400".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(uf.to_u64_bits() == u64(0))
+        assert(err.dlibc_get_errno() == ty.ERANGE)
+
+        // INF / -INFINITY / NAN
+        infv := stdlib.dlibc_strtod(c"INFINITY".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(infv.is_infinite() && !infv.is_sign_negative())
+        ninf := stdlib.dlibc_strtod(c"-inf".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(ninf.is_infinite() && ninf.is_sign_negative())
+        nanv := stdlib.dlibc_strtod(c"nan(foo)".as_ptr().cast<u8>(), addr_of_mut(endp))
+        assert(nanv.is_nan())
+        assert(endp.read() == u8(0))
+
+        // strtof exact 0.1f
+        f32v := stdlib.dlibc_strtof(c"0.1".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        expected_f32: f32 = 0.1
+        assert(f32v.to_u32_bits() == expected_f32.to_u32_bits())
+
+        // DBL_MAX and DBL_MIN exact bit patterns
+        dbl_max := stdlib.dlibc_strtod(c"1.7976931348623157e308".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(dbl_max.to_u64_bits() == u64(0x7fefffffffffffff))
+        dbl_min := stdlib.dlibc_strtod(c"2.2250738585072014e-308".as_ptr().cast<u8>(), ffi.null_mut<*mut u8>())
+        assert(dbl_min.to_u64_bits() == u64(0x0010000000000000))
+    }
+}
+
+@test fn stdlib_qsort_qsort_r_bsearch_and_strdup() {
+    unsafe {
+        // Reversed, duplicates, all-equal, and pseudo-random.
+        mut arr: [i32; 32] = [0; 32]
+        mut i: i32 = 0
+        while i < 32 {
+            arr[i] = 31.wrapping_sub(i)
+            i = i.wrapping_add(1)
+        }
+        stdlib.dlibc_qsort(addr_of_mut(arr[0]).cast<u8>(), usize(32), usize(4), .Some(cmp_i32_asc))
+        i = 0
+        while i < 32 {
+            assert(arr[i] == i)
+            i = i.wrapping_add(1)
+        }
+
+        // qsort_r descending
+        mut dir: i32 = -1
+        stdlib.dlibc_qsort_r(addr_of_mut(arr[0]).cast<u8>(), usize(32), usize(4), .Some(cmp_i32_dir), addr_of_mut(dir).cast<u8>())
+        i = 0
+        while i < 32 {
+            assert(arr[i] == 31.wrapping_sub(i))
+            i = i.wrapping_add(1)
+        }
+
+        // All-equal
+        mut eq: [i32; 24] = [7; 24]
+        stdlib.dlibc_qsort(addr_of_mut(eq[0]).cast<u8>(), usize(24), usize(4), .Some(cmp_i32_asc))
+        assert(eq[0] == 7 && eq[23] == 7)
+
+        // Sort ascending again and bsearch
+        dir = 1
+        stdlib.dlibc_qsort_r(addr_of_mut(arr[0]).cast<u8>(), usize(32), usize(4), .Some(cmp_i32_dir), addr_of_mut(dir).cast<u8>())
+        mut key: i32 = 19
+        found := stdlib.dlibc_bsearch(addr_of(key).cast<u8>(), addr_of(arr[0]).cast<u8>(), usize(32), usize(4), .Some(cmp_i32_asc))
+        assert(!found.is_null())
+        assert(found.cast<i32>().read() == 19)
+        key = 99
+        assert(stdlib.dlibc_bsearch(addr_of(key).cast<u8>(), addr_of(arr[0]).cast<u8>(), usize(32), usize(4), .Some(cmp_i32_asc)).is_null())
+
+        // strdup / strndup
+        s1 := stdlib.dlibc_strdup(c"dunder-libc".as_ptr().cast<u8>())
+        assert(cstr_eq(s1.cast_const(), c"dunder-libc".as_ptr().cast<u8>()))
+        alloc.dlibc_free(s1)
+        s2 := stdlib.dlibc_strndup(c"dunder-libc".as_ptr().cast<u8>(), usize(6))
+        assert(cstr_eq(s2.cast_const(), c"dunder".as_ptr().cast<u8>()))
+        alloc.dlibc_free(s2)
+    }
+}
+
+@test fn stdlib_env_mkstemp_mkdtemp_and_realpath() {
+    unsafe {
+        // setenv / getenv / overwrite=0 / unsetenv
+        k := c"DLIBC_TEST_VAR_XYZ".as_ptr().cast<u8>()
+        v1 := c"hello".as_ptr().cast<u8>()
+        v2 := c"world".as_ptr().cast<u8>()
+        assert(stdlib.dlibc_setenv(k, v1, 1) == 0)
+        assert(cstr_eq(stdlib.dlibc_getenv(k).cast_const(), v1))
+        assert(stdlib.dlibc_setenv(k, v2, 0) == 0)
+        assert(cstr_eq(stdlib.dlibc_getenv(k).cast_const(), v1))
+        assert(stdlib.dlibc_setenv(k, v2, 1) == 0)
+        assert(cstr_eq(stdlib.dlibc_getenv(k).cast_const(), v2))
+        assert(stdlib.dlibc_unsetenv(k) == 0)
+        assert(stdlib.dlibc_getenv(k).is_null())
+
+        // mkstemp
+        mut tmpl: [u8; 32] = [u8(0); 32]
+        src := c"/tmp/dlibc_tmp_XXXXXX".as_ptr().cast<u8>()
+        mut i: usize = 0
+        while src.byte_add(i).read() != u8(0) {
+            tmpl[i] = src.byte_add(i).read()
+            i = i.wrapping_add(usize(1))
+        }
+        fd := stdlib.dlibc_mkstemp(addr_of_mut(tmpl[0]))
+        assert(fd >= 0)
+        assert(os.os_close(fd) == 0)
+
+        // realpath cleans duplicate slashes and `.`
+        mut rp_buf: [u8; 4096] = [u8(0); 4096]
+        rp := stdlib.dlibc_realpath(c"//tmp//./".as_ptr().cast<u8>(), addr_of_mut(rp_buf[0]))
+        assert(!rp.is_null())
+        assert(cstr_eq(rp.cast_const(), c"/tmp".as_ptr().cast<u8>()))
+        assert(os.os_unlink(addr_of(tmpl[0])) == 0)
+
+        // mkdtemp
+        mut dtmpl: [u8; 32] = [u8(0); 32]
+        dsrc := c"/tmp/dlibc_dir_XXXXXX".as_ptr().cast<u8>()
+        i = usize(0)
+        while dsrc.byte_add(i).read() != u8(0) {
+            dtmpl[i] = dsrc.byte_add(i).read()
+            i = i.wrapping_add(usize(1))
+        }
+        dp := stdlib.dlibc_mkdtemp(addr_of_mut(dtmpl[0]))
+        assert(!dp.is_null())
+        assert(os.os_rmdir(dp.cast_const()) == 0)
+    }
+}
+
+@test fn search_and_getopt_long() {
+    unsafe {
+        // hcreate / hsearch / hdestroy
+        assert(search.dlibc_hcreate(16) == 1)
+        e1 := search.DlibcEntry {
+            key: c"alpha".as_ptr().cast<u8>().cast_mut(),
+            data: ffi.from_addr_mut<u8>(usize(101)),
+        }
+        e2 := search.DlibcEntry {
+            key: c"beta".as_ptr().cast<u8>().cast_mut(),
+            data: ffi.from_addr_mut<u8>(usize(202)),
+        }
+        assert(!search.dlibc_hsearch(e1, search.DLIBC_ENTER).is_null())
+        assert(!search.dlibc_hsearch(e2, search.DLIBC_ENTER).is_null())
+        hit := search.dlibc_hsearch(search.DlibcEntry { key: c"beta".as_ptr().cast<u8>().cast_mut(), data: ffi.null_mut<u8>() }, search.DLIBC_FIND)
+        assert(!hit.is_null())
+        assert(hit.read().data.addr() == usize(202))
+        assert(search.dlibc_hsearch(search.DlibcEntry { key: c"gamma".as_ptr().cast<u8>().cast_mut(), data: ffi.null_mut<u8>() }, search.DLIBC_FIND).is_null())
+        search.dlibc_hdestroy()
+
+        // tsearch / tfind / twalk / tdelete
+        mut root := ffi.null_mut<u8>()
+        k1 := c"mango".as_ptr().cast<u8>()
+        k2 := c"apple".as_ptr().cast<u8>()
+        k3 := c"pear".as_ptr().cast<u8>()
+        assert(!search.dlibc_tsearch(k1, addr_of_mut(root), .Some(cmp_cstr_ptr)).is_null())
+        assert(!search.dlibc_tsearch(k2, addr_of_mut(root), .Some(cmp_cstr_ptr)).is_null())
+        assert(!search.dlibc_tsearch(k3, addr_of_mut(root), .Some(cmp_cstr_ptr)).is_null())
+        assert(!search.dlibc_tfind(k2, addr_of(root), .Some(cmp_cstr_ptr)).is_null())
+        TWALK_COUNT = 0
+        search.dlibc_twalk(root.cast_const(), .Some(twalk_counter))
+        assert(TWALK_COUNT == 3)
+        assert(!search.dlibc_tdelete(k1, addr_of_mut(root), .Some(cmp_cstr_ptr)).is_null())
+        assert(search.dlibc_tfind(k1, addr_of(root), .Some(cmp_cstr_ptr)).is_null())
+        _ := search.dlibc_tdelete(k2, addr_of_mut(root), .Some(cmp_cstr_ptr))
+        _ := search.dlibc_tdelete(k3, addr_of_mut(root), .Some(cmp_cstr_ptr))
+        assert(root.is_null())
+
+        // lfind / lsearch
+        mut arr: [i32; 8] = [10, 20, 30, 0, 0, 0, 0, 0]
+        mut nel: usize = 3
+        mut key: i32 = 20
+        assert(!search.dlibc_lfind(addr_of(key).cast<u8>(), addr_of(arr[0]).cast<u8>(), addr_of_mut(nel), usize(4), .Some(cmp_i32_asc)).is_null())
+        key = 40
+        assert(search.dlibc_lfind(addr_of(key).cast<u8>(), addr_of(arr[0]).cast<u8>(), addr_of_mut(nel), usize(4), .Some(cmp_i32_asc)).is_null())
+        _ := search.dlibc_lsearch(addr_of(key).cast<u8>(), addr_of_mut(arr[0]).cast<u8>(), addr_of_mut(nel), usize(4), .Some(cmp_i32_asc))
+        assert(nel == usize(4) && arr[3] == 40)
+
+        // getopt_long
+        mut flag_val: i32 = 0
+        mut longopts: [getopt.DlibcOption; 3] = [
+            getopt.DlibcOption { name: c"verbose".as_ptr().cast<u8>(), has_arg: getopt.DLIBC_NO_ARGUMENT, flag: addr_of_mut(flag_val), val: 9 },
+            getopt.DlibcOption { name: c"output".as_ptr().cast<u8>(), has_arg: getopt.DLIBC_REQUIRED_ARGUMENT, flag: ffi.null_mut<i32>(), val: i32(b'o') },
+            getopt.DlibcOption { name: ffi.null<u8>(), has_arg: 0, flag: ffi.null_mut<i32>(), val: 0 },
+        ]
+        mut argv: [*mut u8; 6] = [
+            c"prog".as_ptr().cast<u8>().cast_mut(),
+            c"-ab".as_ptr().cast<u8>().cast_mut(),
+            c"--verbose".as_ptr().cast<u8>().cast_mut(),
+            c"--output=out.txt".as_ptr().cast<u8>().cast_mut(),
+            c"--".as_ptr().cast<u8>().cast_mut(),
+            c"pos".as_ptr().cast<u8>().cast_mut(),
+        ]
+        getopt.dlibc_set_optind(1)
+        assert(getopt.dlibc_getopt_long(6, addr_of(argv[0]), c"abo:".as_ptr().cast<u8>(), addr_of(longopts[0]), ffi.null_mut<i32>()) == i32(b'a'))
+        assert(getopt.dlibc_getopt_long(6, addr_of(argv[0]), c"abo:".as_ptr().cast<u8>(), addr_of(longopts[0]), ffi.null_mut<i32>()) == i32(b'b'))
+        assert(getopt.dlibc_getopt_long(6, addr_of(argv[0]), c"abo:".as_ptr().cast<u8>(), addr_of(longopts[0]), ffi.null_mut<i32>()) == 0)
+        assert(flag_val == 9)
+        assert(getopt.dlibc_getopt_long(6, addr_of(argv[0]), c"abo:".as_ptr().cast<u8>(), addr_of(longopts[0]), ffi.null_mut<i32>()) == i32(b'o'))
+        assert(cstr_eq(getopt.dlibc_optarg().cast_const(), c"out.txt".as_ptr().cast<u8>()))
+        assert(getopt.dlibc_getopt_long(6, addr_of(argv[0]), c"abo:".as_ptr().cast<u8>(), addr_of(longopts[0]), ffi.null_mut<i32>()) == -1)
+        assert(getopt.dlibc_optind() == 5)
+
+        // insque / remque
+        mut q0: [*mut u8; 2] = [ffi.null_mut<u8>(); 2]
+        mut q1: [*mut u8; 2] = [ffi.null_mut<u8>(); 2]
+        mut q2: [*mut u8; 2] = [ffi.null_mut<u8>(); 2]
+        search.dlibc_insque(addr_of_mut(q0[0]).cast<u8>(), ffi.null_mut<u8>())
+        search.dlibc_insque(addr_of_mut(q2[0]).cast<u8>(), addr_of_mut(q0[0]).cast<u8>())
+        search.dlibc_insque(addr_of_mut(q1[0]).cast<u8>(), addr_of_mut(q0[0]).cast<u8>())
+        assert(q0[0].addr() == addr_of(q1[0]).addr())
+        assert(q1[0].addr() == addr_of(q2[0]).addr())
+        assert(q2[1].addr() == addr_of(q1[0]).addr())
+        search.dlibc_remque(addr_of_mut(q1[0]).cast<u8>())
+        assert(q0[0].addr() == addr_of(q2[0]).addr())
+        assert(q2[1].addr() == addr_of(q0[0]).addr())
+    }
+}

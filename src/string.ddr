@@ -1,0 +1,1025 @@
+capability unsafe
+
+// Pure @no_alloc memory and byte-string operations (<string.h>, <strings.h>).
+// Self-contained: zero dependency on host libc or foundation modules.
+
+import .ctype as ctype
+
+const WORD_SIZE: usize = 8
+const WORD_MASK: usize = 7
+const SWAR_LO: u64 = 0x0101010101010101
+const SWAR_HI: u64 = 0x8080808080808080
+
+// Portable errno values needed by dlibc_strerror_r.
+const ERR_EINVAL: i32 = 22
+const ERR_ERANGE: i32 = 34
+
+// Module-level fallback state for non-reentrant dlibc_strtok (pointer address, 0 = null).
+static mut STRTOK_STATE: usize = 0
+
+@no_alloc
+@inline(always)
+unsafe fn null_mut_u8() -> *mut u8 {
+    __ffi_from_addr(usize(0))
+}
+
+@no_alloc
+@inline(always)
+unsafe fn ptr_from_addr_mut(addr: usize) -> *mut u8 {
+    __ffi_from_addr(addr)
+}
+
+@no_alloc
+@inline(always)
+fn swar_has_zero(w: u64) -> bool {
+    w.wrapping_sub(SWAR_LO).bit_and(w.bit_not()).bit_and(SWAR_HI) != 0
+}
+
+@no_alloc
+@inline(always)
+fn byte_to_word(b: u8) -> u64 {
+    u64(b).wrapping_mul(SWAR_LO)
+}
+
+// =============================================================================
+// Memory operations
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if n == usize(0) || dst.addr() == src.addr() { return dst }
+    mut i: usize = 0
+    if n >= usize(16) && dst.addr().bit_and(WORD_MASK) == src.addr().bit_and(WORD_MASK) {
+        align_off := dst.addr().bit_and(WORD_MASK)
+        if align_off != usize(0) {
+            head := WORD_SIZE.wrapping_sub(align_off)
+            while i < head {
+                dst.add(i).write(src.add(i).read())
+                i = i.wrapping_add(usize(1))
+            }
+        }
+        mut rem := n.wrapping_sub(i)
+        mut wd := dst.add(i).cast<u64>()
+        mut ws := src.add(i).cast<u64>()
+        while rem >= WORD_SIZE {
+            wd.write(ws.read())
+            wd = wd.add(usize(1))
+            ws = ws.add(usize(1))
+            rem = rem.wrapping_sub(WORD_SIZE)
+            i = i.wrapping_add(WORD_SIZE)
+        }
+    }
+    while i < n {
+        dst.add(i).write(src.add(i).read())
+        i = i.wrapping_add(usize(1))
+    }
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if n == usize(0) || dst.addr() == src.addr() { return dst }
+    da := dst.addr()
+    sa := src.addr()
+    if da < sa || da.wrapping_sub(sa) >= n {
+        return dlibc_memcpy(dst, src, n)
+    }
+    // Overlapping backward copy (dst > src and dst - src < n).
+    mut rem := n
+    if rem >= usize(16) && da.bit_and(WORD_MASK) == sa.bit_and(WORD_MASK) {
+        end_off := da.wrapping_add(rem).bit_and(WORD_MASK)
+        if end_off != usize(0) {
+            mut t := end_off
+            while t > usize(0) {
+                rem = rem.wrapping_sub(usize(1))
+                dst.add(rem).write(src.add(rem).read())
+                t = t.wrapping_sub(usize(1))
+            }
+        }
+        while rem >= WORD_SIZE {
+            rem = rem.wrapping_sub(WORD_SIZE)
+            dst.add(rem).cast<u64>().write(src.add(rem).cast<u64>().read())
+        }
+    }
+    while rem > usize(0) {
+        rem = rem.wrapping_sub(usize(1))
+        dst.add(rem).write(src.add(rem).read())
+    }
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    if n == usize(0) { return dst }
+    b := u8(c.bit_and(0xff))
+    mut i: usize = 0
+    if n >= usize(16) {
+        align_off := dst.addr().bit_and(WORD_MASK)
+        if align_off != usize(0) {
+            head := WORD_SIZE.wrapping_sub(align_off)
+            while i < head {
+                dst.add(i).write(b)
+                i = i.wrapping_add(usize(1))
+            }
+        }
+        word := byte_to_word(b)
+        mut rem := n.wrapping_sub(i)
+        mut wd := dst.add(i).cast<u64>()
+        while rem >= WORD_SIZE {
+            wd.write(word)
+            wd = wd.add(usize(1))
+            rem = rem.wrapping_sub(WORD_SIZE)
+            i = i.wrapping_add(WORD_SIZE)
+        }
+    }
+    while i < n {
+        dst.add(i).write(b)
+        i = i.wrapping_add(usize(1))
+    }
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+    if n == usize(0) || s1.addr() == s2.addr() { return 0 }
+    mut i: usize = 0
+    if n >= usize(16) && s1.addr().bit_and(WORD_MASK) == s2.addr().bit_and(WORD_MASK) {
+        align_off := s1.addr().bit_and(WORD_MASK)
+        if align_off != usize(0) {
+            head := WORD_SIZE.wrapping_sub(align_off)
+            while i < head {
+                a := s1.add(i).read()
+                b := s2.add(i).read()
+                if a != b { return i32(a).wrapping_sub(i32(b)) }
+                i = i.wrapping_add(usize(1))
+            }
+        }
+        mut rem := n.wrapping_sub(i)
+        mut w1 := s1.add(i).cast<u64>()
+        mut w2 := s2.add(i).cast<u64>()
+        while rem >= WORD_SIZE {
+            if w1.read() != w2.read() { break }
+            w1 = w1.add(usize(1))
+            w2 = w2.add(usize(1))
+            rem = rem.wrapping_sub(WORD_SIZE)
+            i = i.wrapping_add(WORD_SIZE)
+        }
+    }
+    while i < n {
+        a := s1.add(i).read()
+        b := s2.add(i).read()
+        if a != b { return i32(a).wrapping_sub(i32(b)) }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_memchr(s: *const u8, c: i32, n: usize) -> *mut u8 {
+    target := u8(c.bit_and(0xff))
+    mut i: usize = 0
+    // Align pointer to 8 bytes for SWAR scanning.
+    while i < n && s.add(i).addr().bit_and(WORD_MASK) != usize(0) {
+        if s.add(i).read() == target { return s.add(i).cast_mut() }
+        i = i.wrapping_add(usize(1))
+    }
+    mask := byte_to_word(target)
+    while n.wrapping_sub(i) >= WORD_SIZE {
+        w := s.add(i).cast<u64>().read()
+        if swar_has_zero(w.bit_xor(mask)) {
+            mut j: usize = 0
+            while j < WORD_SIZE {
+                if s.add(i.wrapping_add(j)).read() == target {
+                    return s.add(i.wrapping_add(j)).cast_mut()
+                }
+                j = j.wrapping_add(usize(1))
+            }
+        }
+        i = i.wrapping_add(WORD_SIZE)
+    }
+    while i < n {
+        if s.add(i).read() == target { return s.add(i).cast_mut() }
+        i = i.wrapping_add(usize(1))
+    }
+    null_mut_u8()
+}
+
+@no_alloc
+pub unsafe fn dlibc_memrchr(s: *const u8, c: i32, n: usize) -> *mut u8 {
+    target := u8(c.bit_and(0xff))
+    mut i := n
+    while i > usize(0) {
+        i = i.wrapping_sub(usize(1))
+        if s.add(i).read() == target { return s.add(i).cast_mut() }
+    }
+    null_mut_u8()
+}
+
+@no_alloc
+pub unsafe fn dlibc_memccpy(dst: *mut u8, src: *const u8, c: i32, n: usize) -> *mut u8 {
+    target := u8(c.bit_and(0xff))
+    mut i: usize = 0
+    while i < n {
+        b := src.add(i).read()
+        dst.add(i).write(b)
+        i = i.wrapping_add(usize(1))
+        if b == target { return dst.add(i) }
+    }
+    null_mut_u8()
+}
+
+@no_alloc
+@inline(never)
+unsafe fn explicit_bzero_inner(dst: *mut u8, n: usize) {
+    mut i: usize = 0
+    while i < n {
+        dst.add(i).write(0)
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@no_alloc
+pub unsafe fn dlibc_explicit_bzero(dst: *mut u8, n: usize) {
+    if n == usize(0) { return }
+    explicit_bzero_inner(dst, n)
+}
+
+@no_alloc
+pub unsafe fn dlibc_bzero(dst: *mut u8, n: usize) {
+    _ := dlibc_memset(dst, 0, n)
+}
+
+@no_alloc
+pub unsafe fn dlibc_bcopy(src: *const u8, dst: *mut u8, n: usize) {
+    _ := dlibc_memmove(dst, src, n)
+}
+
+@no_alloc
+pub unsafe fn dlibc_bcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+    dlibc_memcmp(s1, s2, n)
+}
+
+// =============================================================================
+// Two-Way substring search (Crochemore-Perrin, O(n + m) time, O(1) space)
+// =============================================================================
+
+@no_alloc
+@inline(always)
+unsafe fn fold_byte(b: u8, ci: bool) -> u8 {
+    if ci { u8(ctype.dlibc_tolower(i32(b))) } else { b }
+}
+
+@no_alloc
+unsafe fn max_suffix(needle: *const u8, nlen: usize, rev: bool, ci: bool) -> (usize, usize) {
+    // Returns (ms, period) where ms is the starting index of the maximal suffix
+    // under the lexicographical order (reversed when `rev` is true).
+    mut ms := usize(0).wrapping_sub(usize(1))
+    mut j: usize = 0
+    mut k: usize = 1
+    mut p: usize = 1
+    while j.wrapping_add(k) < nlen {
+        a := fold_byte(needle.add(j.wrapping_add(k)).read(), ci)
+        b := fold_byte(needle.add(ms.wrapping_add(k)).read(), ci)
+        if (!rev && a < b) || (rev && a > b) {
+            j = j.wrapping_add(k)
+            k = usize(1)
+            p = j.wrapping_sub(ms)
+        } else if a == b {
+            if k != p {
+                k = k.wrapping_add(usize(1))
+            } else {
+                j = j.wrapping_add(p)
+                k = usize(1)
+            }
+        } else {
+            ms = j
+            j = ms.wrapping_add(usize(1))
+            k = usize(1)
+            p = usize(1)
+        }
+    }
+    (ms, p)
+}
+
+@no_alloc
+unsafe fn bytes_eq_at(a: *const u8, b: *const u8, n: usize, ci: bool) -> bool {
+    if !ci {
+        return dlibc_memcmp(a, b, n) == 0
+    }
+    mut i: usize = 0
+    while i < n {
+        if fold_byte(a.add(i).read(), true) != fold_byte(b.add(i).read(), true) {
+            return false
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    true
+}
+
+@no_alloc
+unsafe fn twoway_search(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize, ci: bool) -> *mut u8 {
+    if nlen == usize(0) { return haystack.cast_mut() }
+    if nlen > hlen { return null_mut_u8() }
+    if nlen == usize(1) {
+        target := fold_byte(needle.read(), ci)
+        if !ci { return dlibc_memchr(haystack, i32(target), hlen) }
+        mut idx: usize = 0
+        while idx < hlen {
+            if fold_byte(haystack.add(idx).read(), true) == target {
+                return haystack.add(idx).cast_mut()
+            }
+            idx = idx.wrapping_add(usize(1))
+        }
+        return null_mut_u8()
+    }
+
+    // Critical factorization: pick the larger suffix index of the two orders.
+    (ms1, p1) := max_suffix(needle, nlen, false, ci)
+    (ms2, p2) := max_suffix(needle, nlen, true, ci)
+    mut l: usize = 0
+    mut p: usize = 0
+    if ms1.wrapping_add(usize(1)) > ms2.wrapping_add(usize(1)) {
+        l = ms1.wrapping_add(usize(1))
+        p = p1
+    } else {
+        l = ms2.wrapping_add(usize(1))
+        p = p2
+    }
+
+    max_pos := hlen.wrapping_sub(nlen)
+    if bytes_eq_at(needle, needle.add(p), l, ci) {
+        // Periodic needle branch.
+        mut pos: usize = 0
+        mut mem: usize = 0
+        while pos <= max_pos {
+            mut i := if l > mem { l } else { mem }
+            while i < nlen && fold_byte(needle.add(i).read(), ci) == fold_byte(haystack.add(pos.wrapping_add(i)).read(), ci) {
+                i = i.wrapping_add(usize(1))
+            }
+            if i < nlen {
+                pos = pos.wrapping_add(i.wrapping_sub(l).wrapping_add(usize(1)))
+                mem = usize(0)
+            } else {
+                mut j := l
+                while j > mem && fold_byte(needle.add(j.wrapping_sub(usize(1))).read(), ci) == fold_byte(haystack.add(pos.wrapping_add(j.wrapping_sub(usize(1)))).read(), ci) {
+                    j = j.wrapping_sub(usize(1))
+                }
+                if j <= mem {
+                    return haystack.add(pos).cast_mut()
+                }
+                pos = pos.wrapping_add(p)
+                mem = nlen.wrapping_sub(p)
+            }
+        }
+        return null_mut_u8()
+    }
+
+    // Non-periodic needle branch.
+    mut period := if l > nlen.wrapping_sub(l) { l } else { nlen.wrapping_sub(l) }
+    period = period.wrapping_add(usize(1))
+    mut pos: usize = 0
+    while pos <= max_pos {
+        mut i := l
+        while i < nlen && fold_byte(needle.add(i).read(), ci) == fold_byte(haystack.add(pos.wrapping_add(i)).read(), ci) {
+            i = i.wrapping_add(usize(1))
+        }
+        if i < nlen {
+            pos = pos.wrapping_add(i.wrapping_sub(l).wrapping_add(usize(1)))
+        } else {
+            mut j := l
+            while j > usize(0) && fold_byte(needle.add(j.wrapping_sub(usize(1))).read(), ci) == fold_byte(haystack.add(pos.wrapping_add(j.wrapping_sub(usize(1)))).read(), ci) {
+                j = j.wrapping_sub(usize(1))
+            }
+            if j == usize(0) {
+                return haystack.add(pos).cast_mut()
+            }
+            pos = pos.wrapping_add(period)
+        }
+    }
+    null_mut_u8()
+}
+
+@no_alloc
+pub unsafe fn dlibc_memmem(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *mut u8 {
+    twoway_search(haystack, hlen, needle, nlen, false)
+}
+
+// =============================================================================
+// String length, copy, concatenation
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_strlen(s: *const u8) -> usize {
+    mut i: usize = 0
+    while s.add(i).addr().bit_and(WORD_MASK) != usize(0) {
+        if s.add(i).read() == 0 { return i }
+        i = i.wrapping_add(usize(1))
+    }
+    while true {
+        w := s.add(i).cast<u64>().read()
+        if swar_has_zero(w) {
+            mut j: usize = 0
+            while j < WORD_SIZE {
+                if s.add(i.wrapping_add(j)).read() == 0 {
+                    return i.wrapping_add(j)
+                }
+                j = j.wrapping_add(usize(1))
+            }
+        }
+        i = i.wrapping_add(WORD_SIZE)
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_strnlen(s: *const u8, maxlen: usize) -> usize {
+    p := dlibc_memchr(s, 0, maxlen)
+    if p.is_null() { return maxlen }
+    p.addr().wrapping_sub(s.addr())
+}
+
+@no_alloc
+pub unsafe fn dlibc_stpcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
+    len := dlibc_strlen(src)
+    _ := dlibc_memcpy(dst, src, len.wrapping_add(usize(1)))
+    dst.add(len)
+}
+
+@no_alloc
+pub unsafe fn dlibc_stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    mut i: usize = 0
+    while i < n {
+        b := src.add(i).read()
+        dst.add(i).write(b)
+        if b == 0 {
+            end := dst.add(i)
+            i = i.wrapping_add(usize(1))
+            if i < n {
+                _ := dlibc_memset(dst.add(i), 0, n.wrapping_sub(i))
+            }
+            return end
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    dst.add(n)
+}
+
+@no_alloc
+pub unsafe fn dlibc_strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
+    _ := dlibc_stpcpy(dst, src)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    _ := dlibc_stpncpy(dst, src, n)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_strlcpy(dst: *mut u8, src: *const u8, size: usize) -> usize {
+    slen := dlibc_strlen(src)
+    if size > usize(0) {
+        copy_len := if slen >= size { size.wrapping_sub(usize(1)) } else { slen }
+        _ := dlibc_memcpy(dst, src, copy_len)
+        dst.add(copy_len).write(0)
+    }
+    slen
+}
+
+@no_alloc
+pub unsafe fn dlibc_strlcat(dst: *mut u8, src: *const u8, size: usize) -> usize {
+    dlen := dlibc_strnlen(dst.cast_const(), size)
+    slen := dlibc_strlen(src)
+    if dlen == size { return size.wrapping_add(slen) }
+    avail := size.wrapping_sub(dlen).wrapping_sub(usize(1))
+    copy_len := if slen < avail { slen } else { avail }
+    _ := dlibc_memcpy(dst.add(dlen), src, copy_len)
+    dst.add(dlen.wrapping_add(copy_len)).write(0)
+    dlen.wrapping_add(slen)
+}
+
+@no_alloc
+pub unsafe fn dlibc_strcat(dst: *mut u8, src: *const u8) -> *mut u8 {
+    dlen := dlibc_strlen(dst.cast_const())
+    _ := dlibc_stpcpy(dst.add(dlen), src)
+    dst
+}
+
+@no_alloc
+pub unsafe fn dlibc_strncat(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    dlen := dlibc_strlen(dst.cast_const())
+    mut i: usize = 0
+    while i < n {
+        b := src.add(i).read()
+        if b == 0 { break }
+        dst.add(dlen.wrapping_add(i)).write(b)
+        i = i.wrapping_add(usize(1))
+    }
+    dst.add(dlen.wrapping_add(i)).write(0)
+    dst
+}
+
+// =============================================================================
+// Comparison
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_strcmp(s1: *const u8, s2: *const u8) -> i32 {
+    mut i: usize = 0
+    while true {
+        a := s1.add(i).read()
+        b := s2.add(i).read()
+        if a != b || a == 0 {
+            return i32(a).wrapping_sub(i32(b))
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_strncmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+    mut i: usize = 0
+    while i < n {
+        a := s1.add(i).read()
+        b := s2.add(i).read()
+        if a != b || a == 0 {
+            return i32(a).wrapping_sub(i32(b))
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_strcoll(s1: *const u8, s2: *const u8) -> i32 {
+    dlibc_strcmp(s1, s2)
+}
+
+@no_alloc
+pub unsafe fn dlibc_strxfrm(dst: *mut u8, src: *const u8, n: usize) -> usize {
+    slen := dlibc_strlen(src)
+    if n > slen {
+        _ := dlibc_memcpy(dst, src, slen.wrapping_add(usize(1)))
+    }
+    slen
+}
+
+@no_alloc
+pub unsafe fn dlibc_strcasecmp(s1: *const u8, s2: *const u8) -> i32 {
+    mut i: usize = 0
+    while true {
+        a := ctype.dlibc_tolower(i32(s1.add(i).read()))
+        b := ctype.dlibc_tolower(i32(s2.add(i).read()))
+        if a != b || a == 0 {
+            return a.wrapping_sub(b)
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+@no_alloc
+pub unsafe fn dlibc_strncasecmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+    mut i: usize = 0
+    while i < n {
+        a := ctype.dlibc_tolower(i32(s1.add(i).read()))
+        b := ctype.dlibc_tolower(i32(s2.add(i).read()))
+        if a != b || a == 0 {
+            return a.wrapping_sub(b)
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    0
+}
+
+// =============================================================================
+// Searching and tokenizing
+// =============================================================================
+
+@no_alloc
+pub unsafe fn dlibc_strchrnul(s: *const u8, c: i32) -> *mut u8 {
+    target := u8(c.bit_and(0xff))
+    mut i: usize = 0
+    while true {
+        b := s.add(i).read()
+        if b == target || b == 0 {
+            return s.add(i).cast_mut()
+        }
+        i = i.wrapping_add(usize(1))
+    }
+    s.cast_mut()
+}
+
+@no_alloc
+pub unsafe fn dlibc_strchr(s: *const u8, c: i32) -> *mut u8 {
+    target := u8(c.bit_and(0xff))
+    p := dlibc_strchrnul(s, c)
+    if p.read() == target { p } else { null_mut_u8() }
+}
+
+@no_alloc
+pub unsafe fn dlibc_strrchr(s: *const u8, c: i32) -> *mut u8 {
+    target := u8(c.bit_and(0xff))
+    len := dlibc_strlen(s)
+    dlibc_memrchr(s, i32(target), len.wrapping_add(usize(1)))
+}
+
+@no_alloc
+pub unsafe fn dlibc_index(s: *const u8, c: i32) -> *mut u8 {
+    dlibc_strchr(s, c)
+}
+
+@no_alloc
+pub unsafe fn dlibc_rindex(s: *const u8, c: i32) -> *mut u8 {
+    dlibc_strrchr(s, c)
+}
+
+@no_alloc
+pub unsafe fn dlibc_strstr(haystack: *const u8, needle: *const u8) -> *mut u8 {
+    nlen := dlibc_strlen(needle)
+    if nlen == usize(0) { return haystack.cast_mut() }
+    if nlen == usize(1) { return dlibc_strchr(haystack, i32(needle.read())) }
+    hlen := dlibc_strlen(haystack)
+    twoway_search(haystack, hlen, needle, nlen, false)
+}
+
+@no_alloc
+pub unsafe fn dlibc_strcasestr(haystack: *const u8, needle: *const u8) -> *mut u8 {
+    nlen := dlibc_strlen(needle)
+    if nlen == usize(0) { return haystack.cast_mut() }
+    hlen := dlibc_strlen(haystack)
+    twoway_search(haystack, hlen, needle, nlen, true)
+}
+
+@no_alloc
+unsafe fn build_byte_set(set: &mut [u64; 4], chars: *const u8) {
+    set[0] = 0
+    set[1] = 0
+    set[2] = 0
+    set[3] = 0
+    mut i: usize = 0
+    while true {
+        b := chars.add(i).read()
+        if b == 0 { break }
+        idx := i32(b.shr(6))
+        bit := u64(1).shl(i32(b.bit_and(63)))
+        set[idx] = set[idx].bit_or(bit)
+        i = i.wrapping_add(usize(1))
+    }
+}
+
+@no_alloc
+@inline(always)
+fn byte_in_set(set: &[u64; 4], b: u8) -> bool {
+    idx := i32(b.shr(6))
+    bit := u64(1).shl(i32(b.bit_and(63)))
+    set[idx].bit_and(bit) != 0
+}
+
+@no_alloc
+pub unsafe fn dlibc_strspn(s: *const u8, accept: *const u8) -> usize {
+    if accept.read() == 0 { return 0 }
+    if accept.add(usize(1)).read() == 0 {
+        target := accept.read()
+        mut i: usize = 0
+        while s.add(i).read() == target {
+            i = i.wrapping_add(usize(1))
+        }
+        return i
+    }
+    mut set: [u64; 4] = [0, 0, 0, 0]
+    build_byte_set(&mut set, accept)
+    mut i: usize = 0
+    while true {
+        b := s.add(i).read()
+        if b == 0 || !byte_in_set(&set, b) { break }
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_strcspn(s: *const u8, reject: *const u8) -> usize {
+    if reject.read() == 0 { return dlibc_strlen(s) }
+    if reject.add(usize(1)).read() == 0 {
+        return dlibc_strchrnul(s, i32(reject.read())).addr().wrapping_sub(s.addr())
+    }
+    mut set: [u64; 4] = [0, 0, 0, 0]
+    build_byte_set(&mut set, reject)
+    mut i: usize = 0
+    while true {
+        b := s.add(i).read()
+        if b == 0 || byte_in_set(&set, b) { break }
+        i = i.wrapping_add(usize(1))
+    }
+    i
+}
+
+@no_alloc
+pub unsafe fn dlibc_strpbrk(s: *const u8, accept: *const u8) -> *mut u8 {
+    off := dlibc_strcspn(s, accept)
+    p := s.add(off)
+    if p.read() == 0 { null_mut_u8() } else { p.cast_mut() }
+}
+
+@no_alloc
+pub unsafe fn dlibc_strsep(stringp: *mut *mut u8, delim: *const u8) -> *mut u8 {
+    if stringp.is_null() { return null_mut_u8() }
+    s := stringp.read()
+    if s.is_null() { return null_mut_u8() }
+    off := dlibc_strcspn(s.cast_const(), delim)
+    end := s.add(off)
+    if end.read() == 0 {
+        stringp.write(null_mut_u8())
+    } else {
+        end.write(0)
+        stringp.write(end.add(usize(1)))
+    }
+    s
+}
+
+@no_alloc
+pub unsafe fn dlibc_strtok_r(str: *mut u8, delim: *const u8, saveptr: *mut *mut u8) -> *mut u8 {
+    mut s := str
+    if s.is_null() {
+        if saveptr.is_null() { return null_mut_u8() }
+        s = saveptr.read()
+        if s.is_null() { return null_mut_u8() }
+    }
+    skip := dlibc_strspn(s.cast_const(), delim)
+    s = s.add(skip)
+    if s.read() == 0 {
+        if !saveptr.is_null() { saveptr.write(null_mut_u8()) }
+        return null_mut_u8()
+    }
+    tok := s
+    span := dlibc_strcspn(tok.cast_const(), delim)
+    end := tok.add(span)
+    if end.read() == 0 {
+        if !saveptr.is_null() { saveptr.write(null_mut_u8()) }
+    } else {
+        end.write(0)
+        if !saveptr.is_null() { saveptr.write(end.add(usize(1))) }
+    }
+    tok
+}
+
+@no_alloc
+pub unsafe fn dlibc_strtok(str: *mut u8, delim: *const u8) -> *mut u8 {
+    mut saved: *mut u8 = ptr_from_addr_mut(STRTOK_STATE)
+    tok := dlibc_strtok_r(str, delim, addr_of(&mut saved))
+    STRTOK_STATE = saved.addr()
+    tok
+}
+
+// =============================================================================
+// Bit scanning (find first set)
+// =============================================================================
+
+@no_alloc
+pub fn dlibc_ffs(i: i32) -> i32 {
+    if i == 0 { return 0 }
+    i32(i.cast_unsigned().trailing_zeros()).wrapping_add(1)
+}
+
+@no_alloc
+pub fn dlibc_ffsl(i: i64) -> i32 {
+    if i == 0 { return 0 }
+    i32(i.cast_unsigned().trailing_zeros()).wrapping_add(1)
+}
+
+@no_alloc
+pub fn dlibc_ffsll(i: i64) -> i32 {
+    dlibc_ffsl(i)
+}
+
+// =============================================================================
+// Error and signal descriptions (self-contained static C strings)
+// =============================================================================
+
+@no_alloc
+fn strerror_lookup(errnum: i32) -> (*const u8, bool) {
+    // Common POSIX errno numbers identical across Darwin and Linux.
+    match errnum {
+        0 => (c"Success".as_ptr().cast<u8>(), true),
+        1 => (c"Operation not permitted".as_ptr().cast<u8>(), true),
+        2 => (c"No such file or directory".as_ptr().cast<u8>(), true),
+        3 => (c"No such process".as_ptr().cast<u8>(), true),
+        4 => (c"Interrupted system call".as_ptr().cast<u8>(), true),
+        5 => (c"Input/output error".as_ptr().cast<u8>(), true),
+        6 => (c"No such device or address".as_ptr().cast<u8>(), true),
+        7 => (c"Argument list too long".as_ptr().cast<u8>(), true),
+        8 => (c"Exec format error".as_ptr().cast<u8>(), true),
+        9 => (c"Bad file descriptor".as_ptr().cast<u8>(), true),
+        10 => (c"No child processes".as_ptr().cast<u8>(), true),
+        12 => (c"Cannot allocate memory".as_ptr().cast<u8>(), true),
+        13 => (c"Permission denied".as_ptr().cast<u8>(), true),
+        14 => (c"Bad address".as_ptr().cast<u8>(), true),
+        16 => (c"Device or resource busy".as_ptr().cast<u8>(), true),
+        17 => (c"File exists".as_ptr().cast<u8>(), true),
+        18 => (c"Invalid cross-device link".as_ptr().cast<u8>(), true),
+        19 => (c"No such device".as_ptr().cast<u8>(), true),
+        20 => (c"Not a directory".as_ptr().cast<u8>(), true),
+        21 => (c"Is a directory".as_ptr().cast<u8>(), true),
+        22 => (c"Invalid argument".as_ptr().cast<u8>(), true),
+        23 => (c"Too many open files in system".as_ptr().cast<u8>(), true),
+        24 => (c"Too many open files".as_ptr().cast<u8>(), true),
+        25 => (c"Inappropriate ioctl for device".as_ptr().cast<u8>(), true),
+        26 => (c"Text file busy".as_ptr().cast<u8>(), true),
+        27 => (c"File too large".as_ptr().cast<u8>(), true),
+        28 => (c"No space left on device".as_ptr().cast<u8>(), true),
+        29 => (c"Illegal seek".as_ptr().cast<u8>(), true),
+        30 => (c"Read-only file system".as_ptr().cast<u8>(), true),
+        31 => (c"Too many links".as_ptr().cast<u8>(), true),
+        32 => (c"Broken pipe".as_ptr().cast<u8>(), true),
+        33 => (c"Numerical argument out of domain".as_ptr().cast<u8>(), true),
+        34 => (c"Numerical result out of range".as_ptr().cast<u8>(), true),
+        _ => strerror_platform(errnum),
+    }
+}
+
+@cfg(os = "macos")
+@no_alloc
+fn strerror_platform(errnum: i32) -> (*const u8, bool) {
+    match errnum {
+        11 => (c"Resource deadlock avoided".as_ptr().cast<u8>(), true),
+        35 => (c"Resource temporarily unavailable".as_ptr().cast<u8>(), true),
+        36 => (c"Operation now in progress".as_ptr().cast<u8>(), true),
+        37 => (c"Operation already in progress".as_ptr().cast<u8>(), true),
+        38 => (c"Socket operation on non-socket".as_ptr().cast<u8>(), true),
+        39 => (c"Destination address required".as_ptr().cast<u8>(), true),
+        40 => (c"Message too long".as_ptr().cast<u8>(), true),
+        41 => (c"Protocol wrong type for socket".as_ptr().cast<u8>(), true),
+        42 => (c"Protocol not available".as_ptr().cast<u8>(), true),
+        43 => (c"Protocol not supported".as_ptr().cast<u8>(), true),
+        45 => (c"Operation not supported".as_ptr().cast<u8>(), true),
+        48 => (c"Address already in use".as_ptr().cast<u8>(), true),
+        49 => (c"Can't assign requested address".as_ptr().cast<u8>(), true),
+        50 => (c"Network is down".as_ptr().cast<u8>(), true),
+        51 => (c"Network is unreachable".as_ptr().cast<u8>(), true),
+        52 => (c"Network dropped connection on reset".as_ptr().cast<u8>(), true),
+        53 => (c"Software caused connection abort".as_ptr().cast<u8>(), true),
+        54 => (c"Connection reset by peer".as_ptr().cast<u8>(), true),
+        55 => (c"No buffer space available".as_ptr().cast<u8>(), true),
+        56 => (c"Socket is already connected".as_ptr().cast<u8>(), true),
+        57 => (c"Socket is not connected".as_ptr().cast<u8>(), true),
+        60 => (c"Operation timed out".as_ptr().cast<u8>(), true),
+        61 => (c"Connection refused".as_ptr().cast<u8>(), true),
+        62 => (c"Too many levels of symbolic links".as_ptr().cast<u8>(), true),
+        63 => (c"File name too long".as_ptr().cast<u8>(), true),
+        64 => (c"Host is down".as_ptr().cast<u8>(), true),
+        65 => (c"No route to host".as_ptr().cast<u8>(), true),
+        66 => (c"Directory not empty".as_ptr().cast<u8>(), true),
+        77 => (c"No locks available".as_ptr().cast<u8>(), true),
+        78 => (c"Function not implemented".as_ptr().cast<u8>(), true),
+        84 => (c"Value too large to be stored in data type".as_ptr().cast<u8>(), true),
+        89 => (c"Operation canceled".as_ptr().cast<u8>(), true),
+        91 => (c"No message of desired type".as_ptr().cast<u8>(), true),
+        92 => (c"Illegal byte sequence".as_ptr().cast<u8>(), true),
+        102 => (c"Operation not supported on socket".as_ptr().cast<u8>(), true),
+        _ => (c"Unknown error".as_ptr().cast<u8>(), false),
+    }
+}
+
+@cfg(not(os = "macos"))
+@no_alloc
+fn strerror_platform(errnum: i32) -> (*const u8, bool) {
+    match errnum {
+        11 => (c"Resource temporarily unavailable".as_ptr().cast<u8>(), true),
+        35 => (c"Resource deadlock avoided".as_ptr().cast<u8>(), true),
+        36 => (c"File name too long".as_ptr().cast<u8>(), true),
+        37 => (c"No locks available".as_ptr().cast<u8>(), true),
+        38 => (c"Function not implemented".as_ptr().cast<u8>(), true),
+        39 => (c"Directory not empty".as_ptr().cast<u8>(), true),
+        40 => (c"Too many levels of symbolic links".as_ptr().cast<u8>(), true),
+        42 => (c"No message of desired type".as_ptr().cast<u8>(), true),
+        75 => (c"Value too large for defined data type".as_ptr().cast<u8>(), true),
+        84 => (c"Invalid or incomplete multibyte or wide character".as_ptr().cast<u8>(), true),
+        88 => (c"Socket operation on non-socket".as_ptr().cast<u8>(), true),
+        89 => (c"Destination address required".as_ptr().cast<u8>(), true),
+        90 => (c"Message too long".as_ptr().cast<u8>(), true),
+        91 => (c"Protocol wrong type for socket".as_ptr().cast<u8>(), true),
+        92 => (c"Protocol not available".as_ptr().cast<u8>(), true),
+        93 => (c"Protocol not supported".as_ptr().cast<u8>(), true),
+        95 => (c"Operation not supported".as_ptr().cast<u8>(), true),
+        98 => (c"Address already in use".as_ptr().cast<u8>(), true),
+        99 => (c"Cannot assign requested address".as_ptr().cast<u8>(), true),
+        100 => (c"Network is down".as_ptr().cast<u8>(), true),
+        101 => (c"Network is unreachable".as_ptr().cast<u8>(), true),
+        102 => (c"Network dropped connection on reset".as_ptr().cast<u8>(), true),
+        103 => (c"Software caused connection abort".as_ptr().cast<u8>(), true),
+        104 => (c"Connection reset by peer".as_ptr().cast<u8>(), true),
+        105 => (c"No buffer space available".as_ptr().cast<u8>(), true),
+        106 => (c"Transport endpoint is already connected".as_ptr().cast<u8>(), true),
+        107 => (c"Transport endpoint is not connected".as_ptr().cast<u8>(), true),
+        110 => (c"Connection timed out".as_ptr().cast<u8>(), true),
+        111 => (c"Connection refused".as_ptr().cast<u8>(), true),
+        112 => (c"Host is down".as_ptr().cast<u8>(), true),
+        113 => (c"No route to host".as_ptr().cast<u8>(), true),
+        114 => (c"Operation already in progress".as_ptr().cast<u8>(), true),
+        115 => (c"Operation now in progress".as_ptr().cast<u8>(), true),
+        125 => (c"Operation canceled".as_ptr().cast<u8>(), true),
+        _ => (c"Unknown error".as_ptr().cast<u8>(), false),
+    }
+}
+
+@no_alloc
+pub fn dlibc_strerror(errnum: i32) -> *const u8 {
+    (msg, _) := strerror_lookup(errnum)
+    msg
+}
+
+@no_alloc
+pub unsafe fn dlibc_strerror_r(errnum: i32, buf: *mut u8, buflen: usize) -> i32 {
+    (msg, known) := strerror_lookup(errnum)
+    if buflen == usize(0) { return ERR_ERANGE }
+    needed := dlibc_strlen(msg)
+    if needed >= buflen {
+        copy_len := buflen.wrapping_sub(usize(1))
+        _ := dlibc_memcpy(buf, msg, copy_len)
+        buf.add(copy_len).write(0)
+        return ERR_ERANGE
+    }
+    _ := dlibc_memcpy(buf, msg, needed.wrapping_add(usize(1)))
+    if known { 0 } else { ERR_EINVAL }
+}
+
+@cfg(os = "macos")
+@no_alloc
+pub fn dlibc_strsignal(sig: i32) -> *const u8 {
+    match sig {
+        1 => c"Hangup".as_ptr().cast<u8>(),
+        2 => c"Interrupt".as_ptr().cast<u8>(),
+        3 => c"Quit".as_ptr().cast<u8>(),
+        4 => c"Illegal instruction".as_ptr().cast<u8>(),
+        5 => c"Trace/BPT trap".as_ptr().cast<u8>(),
+        6 => c"Abort trap".as_ptr().cast<u8>(),
+        7 => c"EMT trap".as_ptr().cast<u8>(),
+        8 => c"Floating point exception".as_ptr().cast<u8>(),
+        9 => c"Killed".as_ptr().cast<u8>(),
+        10 => c"Bus error".as_ptr().cast<u8>(),
+        11 => c"Segmentation fault".as_ptr().cast<u8>(),
+        12 => c"Bad system call".as_ptr().cast<u8>(),
+        13 => c"Broken pipe".as_ptr().cast<u8>(),
+        14 => c"Alarm clock".as_ptr().cast<u8>(),
+        15 => c"Terminated".as_ptr().cast<u8>(),
+        16 => c"Urgent I/O condition".as_ptr().cast<u8>(),
+        17 => c"Suspended (signal)".as_ptr().cast<u8>(),
+        18 => c"Suspended".as_ptr().cast<u8>(),
+        19 => c"Continued".as_ptr().cast<u8>(),
+        20 => c"Child exited".as_ptr().cast<u8>(),
+        21 => c"Stopped (tty input)".as_ptr().cast<u8>(),
+        22 => c"Stopped (tty output)".as_ptr().cast<u8>(),
+        23 => c"I/O possible".as_ptr().cast<u8>(),
+        24 => c"Cputime limit exceeded".as_ptr().cast<u8>(),
+        25 => c"Filesize limit exceeded".as_ptr().cast<u8>(),
+        26 => c"Virtual timer expired".as_ptr().cast<u8>(),
+        27 => c"Profiling timer expired".as_ptr().cast<u8>(),
+        28 => c"Window size changes".as_ptr().cast<u8>(),
+        29 => c"Information request".as_ptr().cast<u8>(),
+        30 => c"User defined signal 1".as_ptr().cast<u8>(),
+        31 => c"User defined signal 2".as_ptr().cast<u8>(),
+        _ => c"Unknown signal".as_ptr().cast<u8>(),
+    }
+}
+
+@cfg(not(os = "macos"))
+@no_alloc
+pub fn dlibc_strsignal(sig: i32) -> *const u8 {
+    match sig {
+        1 => c"Hangup".as_ptr().cast<u8>(),
+        2 => c"Interrupt".as_ptr().cast<u8>(),
+        3 => c"Quit".as_ptr().cast<u8>(),
+        4 => c"Illegal instruction".as_ptr().cast<u8>(),
+        5 => c"Trace/breakpoint trap".as_ptr().cast<u8>(),
+        6 => c"Aborted".as_ptr().cast<u8>(),
+        7 => c"Bus error".as_ptr().cast<u8>(),
+        8 => c"Floating point exception".as_ptr().cast<u8>(),
+        9 => c"Killed".as_ptr().cast<u8>(),
+        10 => c"User defined signal 1".as_ptr().cast<u8>(),
+        11 => c"Segmentation fault".as_ptr().cast<u8>(),
+        12 => c"User defined signal 2".as_ptr().cast<u8>(),
+        13 => c"Broken pipe".as_ptr().cast<u8>(),
+        14 => c"Alarm clock".as_ptr().cast<u8>(),
+        15 => c"Terminated".as_ptr().cast<u8>(),
+        16 => c"Stack fault".as_ptr().cast<u8>(),
+        17 => c"Child exited".as_ptr().cast<u8>(),
+        18 => c"Continued".as_ptr().cast<u8>(),
+        19 => c"Stopped (signal)".as_ptr().cast<u8>(),
+        20 => c"Stopped".as_ptr().cast<u8>(),
+        21 => c"Stopped (tty input)".as_ptr().cast<u8>(),
+        22 => c"Stopped (tty output)".as_ptr().cast<u8>(),
+        23 => c"Urgent I/O condition".as_ptr().cast<u8>(),
+        24 => c"CPU time limit exceeded".as_ptr().cast<u8>(),
+        25 => c"File size limit exceeded".as_ptr().cast<u8>(),
+        26 => c"Virtual timer expired".as_ptr().cast<u8>(),
+        27 => c"Profiling timer expired".as_ptr().cast<u8>(),
+        28 => c"Window changed".as_ptr().cast<u8>(),
+        29 => c"I/O possible".as_ptr().cast<u8>(),
+        30 => c"Power failure".as_ptr().cast<u8>(),
+        31 => c"Bad system call".as_ptr().cast<u8>(),
+        _ => c"Unknown signal".as_ptr().cast<u8>(),
+    }
+}

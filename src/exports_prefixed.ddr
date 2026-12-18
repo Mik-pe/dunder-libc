@@ -1,0 +1,666 @@
+capability unsafe
+
+import .types as ty
+import .errno as err
+import .ctype as ct
+import .string as st
+import .wchar as wc
+import .time as tm
+import .locale as loc
+import .signal as sig
+import .posix as px
+import .regex as rx
+
+// C-ABI @export("dlibc_*") wrappers for modules that expose native Dunder pub fns.
+// Modules already carrying @export (alloc, stdlib, search, getopt, stdio, printf,
+// scanf, math, complex, fenv, and errno.dlibc_errno_ptr) are NOT duplicated here.
+
+// ============================================================================
+// errno helpers
+// ============================================================================
+
+@export("dlibc_get_errno")
+pub extern "C" fn exp_dlibc_get_errno() -> i32 {
+    err.dlibc_get_errno()
+}
+
+@export("dlibc_set_errno")
+pub extern "C" fn exp_dlibc_set_errno(e: i32) {
+    err.dlibc_set_errno(e)
+}
+
+@no_alloc
+@export("dlibc_strerror_ptr")
+pub extern "C" fn exp_dlibc_strerror_ptr(e: i32) -> *const u8 {
+    err.dlibc_strerror_ptr(e)
+}
+
+// ============================================================================
+// ctype (16)
+// ============================================================================
+
+@no_alloc
+@export("dlibc_isalnum")
+pub extern "C" fn exp_dlibc_isalnum(c: i32) -> i32 { ct.dlibc_isalnum(c) }
+@no_alloc
+@export("dlibc_isalpha")
+pub extern "C" fn exp_dlibc_isalpha(c: i32) -> i32 { ct.dlibc_isalpha(c) }
+@no_alloc
+@export("dlibc_isblank")
+pub extern "C" fn exp_dlibc_isblank(c: i32) -> i32 { ct.dlibc_isblank(c) }
+@no_alloc
+@export("dlibc_iscntrl")
+pub extern "C" fn exp_dlibc_iscntrl(c: i32) -> i32 { ct.dlibc_iscntrl(c) }
+@no_alloc
+@export("dlibc_isdigit")
+pub extern "C" fn exp_dlibc_isdigit(c: i32) -> i32 { ct.dlibc_isdigit(c) }
+@no_alloc
+@export("dlibc_isgraph")
+pub extern "C" fn exp_dlibc_isgraph(c: i32) -> i32 { ct.dlibc_isgraph(c) }
+@no_alloc
+@export("dlibc_islower")
+pub extern "C" fn exp_dlibc_islower(c: i32) -> i32 { ct.dlibc_islower(c) }
+@no_alloc
+@export("dlibc_isprint")
+pub extern "C" fn exp_dlibc_isprint(c: i32) -> i32 { ct.dlibc_isprint(c) }
+@no_alloc
+@export("dlibc_ispunct")
+pub extern "C" fn exp_dlibc_ispunct(c: i32) -> i32 { ct.dlibc_ispunct(c) }
+@no_alloc
+@export("dlibc_isspace")
+pub extern "C" fn exp_dlibc_isspace(c: i32) -> i32 { ct.dlibc_isspace(c) }
+@no_alloc
+@export("dlibc_isupper")
+pub extern "C" fn exp_dlibc_isupper(c: i32) -> i32 { ct.dlibc_isupper(c) }
+@no_alloc
+@export("dlibc_isxdigit")
+pub extern "C" fn exp_dlibc_isxdigit(c: i32) -> i32 { ct.dlibc_isxdigit(c) }
+@no_alloc
+@export("dlibc_isascii")
+pub extern "C" fn exp_dlibc_isascii(c: i32) -> i32 { ct.dlibc_isascii(c) }
+@no_alloc
+@export("dlibc_tolower")
+pub extern "C" fn exp_dlibc_tolower(c: i32) -> i32 { ct.dlibc_tolower(c) }
+@no_alloc
+@export("dlibc_toupper")
+pub extern "C" fn exp_dlibc_toupper(c: i32) -> i32 { ct.dlibc_toupper(c) }
+@no_alloc
+@export("dlibc_toascii")
+pub extern "C" fn exp_dlibc_toascii(c: i32) -> i32 { ct.dlibc_toascii(c) }
+
+// ============================================================================
+// string & strings (47)
+// ============================================================================
+
+@no_alloc
+@export("dlibc_memcpy")
+pub extern "C" fn exp_dlibc_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 { unsafe { st.dlibc_memcpy(dst, src, n) } }
+@no_alloc
+@export("dlibc_memmove")
+pub extern "C" fn exp_dlibc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 { unsafe { st.dlibc_memmove(dst, src, n) } }
+@no_alloc
+@export("dlibc_memset")
+pub extern "C" fn exp_dlibc_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 { unsafe { st.dlibc_memset(dst, c, n) } }
+@no_alloc
+@export("dlibc_memcmp")
+pub extern "C" fn exp_dlibc_memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 { unsafe { st.dlibc_memcmp(s1, s2, n) } }
+@no_alloc
+@export("dlibc_memchr")
+pub extern "C" fn exp_dlibc_memchr(s: *const u8, c: i32, n: usize) -> *mut u8 { unsafe { st.dlibc_memchr(s, c, n) } }
+@no_alloc
+@export("dlibc_memrchr")
+pub extern "C" fn exp_dlibc_memrchr(s: *const u8, c: i32, n: usize) -> *mut u8 { unsafe { st.dlibc_memrchr(s, c, n) } }
+@no_alloc
+@export("dlibc_memccpy")
+pub extern "C" fn exp_dlibc_memccpy(dst: *mut u8, src: *const u8, c: i32, n: usize) -> *mut u8 { unsafe { st.dlibc_memccpy(dst, src, c, n) } }
+@no_alloc
+@export("dlibc_memmem")
+pub extern "C" fn exp_dlibc_memmem(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *mut u8 { unsafe { st.dlibc_memmem(haystack, hlen, needle, nlen) } }
+@no_alloc
+@export("dlibc_explicit_bzero")
+pub extern "C" fn exp_dlibc_explicit_bzero(dst: *mut u8, n: usize) { unsafe { st.dlibc_explicit_bzero(dst, n) } }
+@no_alloc
+@export("dlibc_bzero")
+pub extern "C" fn exp_dlibc_bzero(dst: *mut u8, n: usize) { unsafe { st.dlibc_bzero(dst, n) } }
+@no_alloc
+@export("dlibc_bcopy")
+pub extern "C" fn exp_dlibc_bcopy(src: *const u8, dst: *mut u8, n: usize) { unsafe { st.dlibc_bcopy(src, dst, n) } }
+@no_alloc
+@export("dlibc_bcmp")
+pub extern "C" fn exp_dlibc_bcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 { unsafe { st.dlibc_bcmp(s1, s2, n) } }
+@no_alloc
+@export("dlibc_strlen")
+pub extern "C" fn exp_dlibc_strlen(s: *const u8) -> usize { unsafe { st.dlibc_strlen(s) } }
+@no_alloc
+@export("dlibc_strnlen")
+pub extern "C" fn exp_dlibc_strnlen(s: *const u8, maxlen: usize) -> usize { unsafe { st.dlibc_strnlen(s, maxlen) } }
+@no_alloc
+@export("dlibc_stpcpy")
+pub extern "C" fn exp_dlibc_stpcpy(dst: *mut u8, src: *const u8) -> *mut u8 { unsafe { st.dlibc_stpcpy(dst, src) } }
+@no_alloc
+@export("dlibc_stpncpy")
+pub extern "C" fn exp_dlibc_stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 { unsafe { st.dlibc_stpncpy(dst, src, n) } }
+@no_alloc
+@export("dlibc_strcpy")
+pub extern "C" fn exp_dlibc_strcpy(dst: *mut u8, src: *const u8) -> *mut u8 { unsafe { st.dlibc_strcpy(dst, src) } }
+@no_alloc
+@export("dlibc_strncpy")
+pub extern "C" fn exp_dlibc_strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 { unsafe { st.dlibc_strncpy(dst, src, n) } }
+@no_alloc
+@export("dlibc_strlcpy")
+pub extern "C" fn exp_dlibc_strlcpy(dst: *mut u8, src: *const u8, size: usize) -> usize { unsafe { st.dlibc_strlcpy(dst, src, size) } }
+@no_alloc
+@export("dlibc_strlcat")
+pub extern "C" fn exp_dlibc_strlcat(dst: *mut u8, src: *const u8, size: usize) -> usize { unsafe { st.dlibc_strlcat(dst, src, size) } }
+@no_alloc
+@export("dlibc_strcat")
+pub extern "C" fn exp_dlibc_strcat(dst: *mut u8, src: *const u8) -> *mut u8 { unsafe { st.dlibc_strcat(dst, src) } }
+@no_alloc
+@export("dlibc_strncat")
+pub extern "C" fn exp_dlibc_strncat(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 { unsafe { st.dlibc_strncat(dst, src, n) } }
+@no_alloc
+@export("dlibc_strcmp")
+pub extern "C" fn exp_dlibc_strcmp(s1: *const u8, s2: *const u8) -> i32 { unsafe { st.dlibc_strcmp(s1, s2) } }
+@no_alloc
+@export("dlibc_strncmp")
+pub extern "C" fn exp_dlibc_strncmp(s1: *const u8, s2: *const u8, n: usize) -> i32 { unsafe { st.dlibc_strncmp(s1, s2, n) } }
+@no_alloc
+@export("dlibc_strcoll")
+pub extern "C" fn exp_dlibc_strcoll(s1: *const u8, s2: *const u8) -> i32 { unsafe { st.dlibc_strcoll(s1, s2) } }
+@no_alloc
+@export("dlibc_strxfrm")
+pub extern "C" fn exp_dlibc_strxfrm(dst: *mut u8, src: *const u8, n: usize) -> usize { unsafe { st.dlibc_strxfrm(dst, src, n) } }
+@no_alloc
+@export("dlibc_strcasecmp")
+pub extern "C" fn exp_dlibc_strcasecmp(s1: *const u8, s2: *const u8) -> i32 { unsafe { st.dlibc_strcasecmp(s1, s2) } }
+@no_alloc
+@export("dlibc_strncasecmp")
+pub extern "C" fn exp_dlibc_strncasecmp(s1: *const u8, s2: *const u8, n: usize) -> i32 { unsafe { st.dlibc_strncasecmp(s1, s2, n) } }
+@no_alloc
+@export("dlibc_strchrnul")
+pub extern "C" fn exp_dlibc_strchrnul(s: *const u8, c: i32) -> *mut u8 { unsafe { st.dlibc_strchrnul(s, c) } }
+@no_alloc
+@export("dlibc_strchr")
+pub extern "C" fn exp_dlibc_strchr(s: *const u8, c: i32) -> *mut u8 { unsafe { st.dlibc_strchr(s, c) } }
+@no_alloc
+@export("dlibc_strrchr")
+pub extern "C" fn exp_dlibc_strrchr(s: *const u8, c: i32) -> *mut u8 { unsafe { st.dlibc_strrchr(s, c) } }
+@no_alloc
+@export("dlibc_index")
+pub extern "C" fn exp_dlibc_index(s: *const u8, c: i32) -> *mut u8 { unsafe { st.dlibc_index(s, c) } }
+@no_alloc
+@export("dlibc_rindex")
+pub extern "C" fn exp_dlibc_rindex(s: *const u8, c: i32) -> *mut u8 { unsafe { st.dlibc_rindex(s, c) } }
+@no_alloc
+@export("dlibc_strstr")
+pub extern "C" fn exp_dlibc_strstr(haystack: *const u8, needle: *const u8) -> *mut u8 { unsafe { st.dlibc_strstr(haystack, needle) } }
+@no_alloc
+@export("dlibc_strcasestr")
+pub extern "C" fn exp_dlibc_strcasestr(haystack: *const u8, needle: *const u8) -> *mut u8 { unsafe { st.dlibc_strcasestr(haystack, needle) } }
+@no_alloc
+@export("dlibc_strspn")
+pub extern "C" fn exp_dlibc_strspn(s: *const u8, accept: *const u8) -> usize { unsafe { st.dlibc_strspn(s, accept) } }
+@no_alloc
+@export("dlibc_strcspn")
+pub extern "C" fn exp_dlibc_strcspn(s: *const u8, reject: *const u8) -> usize { unsafe { st.dlibc_strcspn(s, reject) } }
+@no_alloc
+@export("dlibc_strpbrk")
+pub extern "C" fn exp_dlibc_strpbrk(s: *const u8, accept: *const u8) -> *mut u8 { unsafe { st.dlibc_strpbrk(s, accept) } }
+@no_alloc
+@export("dlibc_strsep")
+pub extern "C" fn exp_dlibc_strsep(stringp: *mut *mut u8, delim: *const u8) -> *mut u8 { unsafe { st.dlibc_strsep(stringp, delim) } }
+@no_alloc
+@export("dlibc_strtok_r")
+pub extern "C" fn exp_dlibc_strtok_r(s: *mut u8, delim: *const u8, saveptr: *mut *mut u8) -> *mut u8 { unsafe { st.dlibc_strtok_r(s, delim, saveptr) } }
+@no_alloc
+@export("dlibc_strtok")
+pub extern "C" fn exp_dlibc_strtok(s: *mut u8, delim: *const u8) -> *mut u8 { unsafe { st.dlibc_strtok(s, delim) } }
+@no_alloc
+@export("dlibc_ffs")
+pub extern "C" fn exp_dlibc_ffs(i: i32) -> i32 { st.dlibc_ffs(i) }
+@no_alloc
+@export("dlibc_ffsl")
+pub extern "C" fn exp_dlibc_ffsl(i: i64) -> i32 { st.dlibc_ffsl(i) }
+@no_alloc
+@export("dlibc_ffsll")
+pub extern "C" fn exp_dlibc_ffsll(i: i64) -> i32 { st.dlibc_ffsll(i) }
+@no_alloc
+@export("dlibc_strerror")
+pub extern "C" fn exp_dlibc_strerror(errnum: i32) -> *const u8 { st.dlibc_strerror(errnum) }
+@no_alloc
+@export("dlibc_strerror_r")
+pub extern "C" fn exp_dlibc_strerror_r(errnum: i32, buf: *mut u8, buflen: usize) -> i32 { unsafe { st.dlibc_strerror_r(errnum, buf, buflen) } }
+@no_alloc
+@export("dlibc_strsignal")
+pub extern "C" fn exp_dlibc_strsignal(sig: i32) -> *const u8 { st.dlibc_strsignal(sig) }
+
+// ============================================================================
+// wchar, wctype, uchar (65)
+// ============================================================================
+
+@no_alloc
+@export("dlibc_mbsinit")
+pub extern "C" fn exp_dlibc_mbsinit(ps: *const wc.DlibcMbstate) -> i32 { unsafe { wc.dlibc_mbsinit(ps) } }
+@no_alloc
+@export("dlibc_btowc")
+pub extern "C" fn exp_dlibc_btowc(c: i32) -> i32 { wc.dlibc_btowc(c) }
+@no_alloc
+@export("dlibc_wctob")
+pub extern "C" fn exp_dlibc_wctob(c: i32) -> i32 { wc.dlibc_wctob(c) }
+@no_alloc
+@export("dlibc_mbrtowc")
+pub extern "C" fn exp_dlibc_mbrtowc(pwc: *mut i32, s: *const u8, n: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_mbrtowc(pwc, s, n, ps) } }
+@no_alloc
+@export("dlibc_mbrlen")
+pub extern "C" fn exp_dlibc_mbrlen(s: *const u8, n: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_mbrlen(s, n, ps) } }
+@no_alloc
+@export("dlibc_wcrtomb")
+pub extern "C" fn exp_dlibc_wcrtomb(s: *mut u8, c: i32, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_wcrtomb(s, c, ps) } }
+@no_alloc
+@export("dlibc_mblen")
+pub extern "C" fn exp_dlibc_mblen(s: *const u8, n: usize) -> i32 { unsafe { wc.dlibc_mblen(s, n) } }
+@no_alloc
+@export("dlibc_mbtowc")
+pub extern "C" fn exp_dlibc_mbtowc(pwc: *mut i32, s: *const u8, n: usize) -> i32 { unsafe { wc.dlibc_mbtowc(pwc, s, n) } }
+@no_alloc
+@export("dlibc_wctomb")
+pub extern "C" fn exp_dlibc_wctomb(s: *mut u8, c: i32) -> i32 { unsafe { wc.dlibc_wctomb(s, c) } }
+@no_alloc
+@export("dlibc_mbsnrtowcs")
+pub extern "C" fn exp_dlibc_mbsnrtowcs(dst: *mut i32, src: *mut *const u8, nms: usize, len: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_mbsnrtowcs(dst, src, nms, len, ps) } }
+@no_alloc
+@export("dlibc_mbsrtowcs")
+pub extern "C" fn exp_dlibc_mbsrtowcs(dst: *mut i32, src: *mut *const u8, len: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_mbsrtowcs(dst, src, len, ps) } }
+@no_alloc
+@export("dlibc_mbstowcs")
+pub extern "C" fn exp_dlibc_mbstowcs(dst: *mut i32, src: *const u8, len: usize) -> usize { unsafe { wc.dlibc_mbstowcs(dst, src, len) } }
+@no_alloc
+@export("dlibc_wcsnrtombs")
+pub extern "C" fn exp_dlibc_wcsnrtombs(dst: *mut u8, src: *mut *const i32, nwc: usize, len: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_wcsnrtombs(dst, src, nwc, len, ps) } }
+@no_alloc
+@export("dlibc_wcsrtombs")
+pub extern "C" fn exp_dlibc_wcsrtombs(dst: *mut u8, src: *mut *const i32, len: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_wcsrtombs(dst, src, len, ps) } }
+@no_alloc
+@export("dlibc_wcstombs")
+pub extern "C" fn exp_dlibc_wcstombs(dst: *mut u8, src: *const i32, len: usize) -> usize { unsafe { wc.dlibc_wcstombs(dst, src, len) } }
+@no_alloc
+@export("dlibc_mbrtoc16")
+pub extern "C" fn exp_dlibc_mbrtoc16(pc16: *mut u16, s: *const u8, n: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_mbrtoc16(pc16, s, n, ps) } }
+@no_alloc
+@export("dlibc_c16rtomb")
+pub extern "C" fn exp_dlibc_c16rtomb(s: *mut u8, c16: u16, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_c16rtomb(s, c16, ps) } }
+@no_alloc
+@export("dlibc_mbrtoc32")
+pub extern "C" fn exp_dlibc_mbrtoc32(pc32: *mut u32, s: *const u8, n: usize, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_mbrtoc32(pc32, s, n, ps) } }
+@no_alloc
+@export("dlibc_c32rtomb")
+pub extern "C" fn exp_dlibc_c32rtomb(s: *mut u8, c32: u32, ps: *mut wc.DlibcMbstate) -> usize { unsafe { wc.dlibc_c32rtomb(s, c32, ps) } }
+@no_alloc
+@export("dlibc_wmemcpy")
+pub extern "C" fn exp_dlibc_wmemcpy(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wmemcpy(dst, src, n) } }
+@no_alloc
+@export("dlibc_wmemmove")
+pub extern "C" fn exp_dlibc_wmemmove(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wmemmove(dst, src, n) } }
+@no_alloc
+@export("dlibc_wmemset")
+pub extern "C" fn exp_dlibc_wmemset(dst: *mut i32, c: i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wmemset(dst, c, n) } }
+@no_alloc
+@export("dlibc_wmemcmp")
+pub extern "C" fn exp_dlibc_wmemcmp(s1: *const i32, s2: *const i32, n: usize) -> i32 { unsafe { wc.dlibc_wmemcmp(s1, s2, n) } }
+@no_alloc
+@export("dlibc_wmemchr")
+pub extern "C" fn exp_dlibc_wmemchr(s: *const i32, c: i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wmemchr(s, c, n) } }
+@no_alloc
+@export("dlibc_wcslen")
+pub extern "C" fn exp_dlibc_wcslen(s: *const i32) -> usize { unsafe { wc.dlibc_wcslen(s) } }
+@no_alloc
+@export("dlibc_wcsnlen")
+pub extern "C" fn exp_dlibc_wcsnlen(s: *const i32, maxlen: usize) -> usize { unsafe { wc.dlibc_wcsnlen(s, maxlen) } }
+@no_alloc
+@export("dlibc_wcpcpy")
+pub extern "C" fn exp_dlibc_wcpcpy(dst: *mut i32, src: *const i32) -> *mut i32 { unsafe { wc.dlibc_wcpcpy(dst, src) } }
+@no_alloc
+@export("dlibc_wcpncpy")
+pub extern "C" fn exp_dlibc_wcpncpy(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wcpncpy(dst, src, n) } }
+@no_alloc
+@export("dlibc_wcscpy")
+pub extern "C" fn exp_dlibc_wcscpy(dst: *mut i32, src: *const i32) -> *mut i32 { unsafe { wc.dlibc_wcscpy(dst, src) } }
+@no_alloc
+@export("dlibc_wcsncpy")
+pub extern "C" fn exp_dlibc_wcsncpy(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wcsncpy(dst, src, n) } }
+@no_alloc
+@export("dlibc_wcscat")
+pub extern "C" fn exp_dlibc_wcscat(dst: *mut i32, src: *const i32) -> *mut i32 { unsafe { wc.dlibc_wcscat(dst, src) } }
+@no_alloc
+@export("dlibc_wcsncat")
+pub extern "C" fn exp_dlibc_wcsncat(dst: *mut i32, src: *const i32, n: usize) -> *mut i32 { unsafe { wc.dlibc_wcsncat(dst, src, n) } }
+@no_alloc
+@export("dlibc_wcscmp")
+pub extern "C" fn exp_dlibc_wcscmp(s1: *const i32, s2: *const i32) -> i32 { unsafe { wc.dlibc_wcscmp(s1, s2) } }
+@no_alloc
+@export("dlibc_wcsncmp")
+pub extern "C" fn exp_dlibc_wcsncmp(s1: *const i32, s2: *const i32, n: usize) -> i32 { unsafe { wc.dlibc_wcsncmp(s1, s2, n) } }
+@no_alloc
+@export("dlibc_wcscoll")
+pub extern "C" fn exp_dlibc_wcscoll(s1: *const i32, s2: *const i32) -> i32 { unsafe { wc.dlibc_wcscoll(s1, s2) } }
+@no_alloc
+@export("dlibc_wcsxfrm")
+pub extern "C" fn exp_dlibc_wcsxfrm(dst: *mut i32, src: *const i32, n: usize) -> usize { unsafe { wc.dlibc_wcsxfrm(dst, src, n) } }
+@no_alloc
+@export("dlibc_wcschr")
+pub extern "C" fn exp_dlibc_wcschr(s: *const i32, c: i32) -> *mut i32 { unsafe { wc.dlibc_wcschr(s, c) } }
+@no_alloc
+@export("dlibc_wcsrchr")
+pub extern "C" fn exp_dlibc_wcsrchr(s: *const i32, c: i32) -> *mut i32 { unsafe { wc.dlibc_wcsrchr(s, c) } }
+@no_alloc
+@export("dlibc_wcsstr")
+pub extern "C" fn exp_dlibc_wcsstr(haystack: *const i32, needle: *const i32) -> *mut i32 { unsafe { wc.dlibc_wcsstr(haystack, needle) } }
+@no_alloc
+@export("dlibc_wcsspn")
+pub extern "C" fn exp_dlibc_wcsspn(s: *const i32, accept: *const i32) -> usize { unsafe { wc.dlibc_wcsspn(s, accept) } }
+@no_alloc
+@export("dlibc_wcscspn")
+pub extern "C" fn exp_dlibc_wcscspn(s: *const i32, reject: *const i32) -> usize { unsafe { wc.dlibc_wcscspn(s, reject) } }
+@no_alloc
+@export("dlibc_wcspbrk")
+pub extern "C" fn exp_dlibc_wcspbrk(s: *const i32, accept: *const i32) -> *mut i32 { unsafe { wc.dlibc_wcspbrk(s, accept) } }
+@no_alloc
+@export("dlibc_wcstok")
+pub extern "C" fn exp_dlibc_wcstok(wcs: *mut i32, delim: *const i32, saveptr: *mut *mut i32) -> *mut i32 { unsafe { wc.dlibc_wcstok(wcs, delim, saveptr) } }
+@no_alloc
+@export("dlibc_iswupper")
+pub extern "C" fn exp_dlibc_iswupper(c: i32) -> i32 { wc.dlibc_iswupper(c) }
+@no_alloc
+@export("dlibc_iswlower")
+pub extern "C" fn exp_dlibc_iswlower(c: i32) -> i32 { wc.dlibc_iswlower(c) }
+@no_alloc
+@export("dlibc_iswalpha")
+pub extern "C" fn exp_dlibc_iswalpha(c: i32) -> i32 { wc.dlibc_iswalpha(c) }
+@no_alloc
+@export("dlibc_iswdigit")
+pub extern "C" fn exp_dlibc_iswdigit(c: i32) -> i32 { wc.dlibc_iswdigit(c) }
+@no_alloc
+@export("dlibc_iswxdigit")
+pub extern "C" fn exp_dlibc_iswxdigit(c: i32) -> i32 { wc.dlibc_iswxdigit(c) }
+@no_alloc
+@export("dlibc_iswalnum")
+pub extern "C" fn exp_dlibc_iswalnum(c: i32) -> i32 { wc.dlibc_iswalnum(c) }
+@no_alloc
+@export("dlibc_iswspace")
+pub extern "C" fn exp_dlibc_iswspace(c: i32) -> i32 { wc.dlibc_iswspace(c) }
+@no_alloc
+@export("dlibc_iswblank")
+pub extern "C" fn exp_dlibc_iswblank(c: i32) -> i32 { wc.dlibc_iswblank(c) }
+@no_alloc
+@export("dlibc_iswcntrl")
+pub extern "C" fn exp_dlibc_iswcntrl(c: i32) -> i32 { wc.dlibc_iswcntrl(c) }
+@no_alloc
+@export("dlibc_iswprint")
+pub extern "C" fn exp_dlibc_iswprint(c: i32) -> i32 { wc.dlibc_iswprint(c) }
+@no_alloc
+@export("dlibc_iswgraph")
+pub extern "C" fn exp_dlibc_iswgraph(c: i32) -> i32 { wc.dlibc_iswgraph(c) }
+@no_alloc
+@export("dlibc_iswpunct")
+pub extern "C" fn exp_dlibc_iswpunct(c: i32) -> i32 { wc.dlibc_iswpunct(c) }
+@no_alloc
+@export("dlibc_towlower")
+pub extern "C" fn exp_dlibc_towlower(c: i32) -> i32 { wc.dlibc_towlower(c) }
+@no_alloc
+@export("dlibc_towupper")
+pub extern "C" fn exp_dlibc_towupper(c: i32) -> i32 { wc.dlibc_towupper(c) }
+@no_alloc
+@export("dlibc_wctype")
+pub extern "C" fn exp_dlibc_wctype(name: *const u8) -> u32 { unsafe { u32(wc.dlibc_wctype(name).bit_and(u64(0xffffffff))) } }
+@no_alloc
+@export("dlibc_iswctype")
+pub extern "C" fn exp_dlibc_iswctype(c: i32, desc: u32) -> i32 { wc.dlibc_iswctype(c, u64(desc)) }
+@no_alloc
+@export("dlibc_wctrans")
+pub extern "C" fn exp_dlibc_wctrans(name: *const u8) -> u32 { unsafe { u32(wc.dlibc_wctrans(name).bit_and(u64(0xffffffff))) } }
+@no_alloc
+@export("dlibc_towctrans")
+pub extern "C" fn exp_dlibc_towctrans(c: i32, desc: u32) -> i32 { wc.dlibc_towctrans(c, u64(desc)) }
+@no_alloc
+@export("dlibc_wcstol")
+pub extern "C" fn exp_dlibc_wcstol(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> i64 { unsafe { wc.dlibc_wcstol(nptr, endptr, base) } }
+@no_alloc
+@export("dlibc_wcstoll")
+pub extern "C" fn exp_dlibc_wcstoll(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> i64 { unsafe { wc.dlibc_wcstoll(nptr, endptr, base) } }
+@no_alloc
+@export("dlibc_wcstoul")
+pub extern "C" fn exp_dlibc_wcstoul(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> u64 { unsafe { wc.dlibc_wcstoul(nptr, endptr, base) } }
+@no_alloc
+@export("dlibc_wcstoull")
+pub extern "C" fn exp_dlibc_wcstoull(nptr: *const i32, endptr: *mut *mut i32, base: i32) -> u64 { unsafe { wc.dlibc_wcstoull(nptr, endptr, base) } }
+
+// ============================================================================
+// time (21)
+// ============================================================================
+
+@export("dlibc_clock_gettime")
+pub extern "C" fn exp_dlibc_clock_gettime(clk_id: i32, tp: *mut ty.Timespec) -> i32 { unsafe { tm.dlibc_clock_gettime(clk_id, tp) } }
+@export("dlibc_clock_getres")
+pub extern "C" fn exp_dlibc_clock_getres(clk_id: i32, res: *mut ty.Timespec) -> i32 { unsafe { tm.dlibc_clock_getres(clk_id, res) } }
+@export("dlibc_nanosleep")
+pub extern "C" fn exp_dlibc_nanosleep(req: *const ty.Timespec, rem: *mut ty.Timespec) -> i32 { unsafe { tm.dlibc_nanosleep(req, rem) } }
+@export("dlibc_gettimeofday")
+pub extern "C" fn exp_dlibc_gettimeofday(tv: *mut ty.Timeval, tz: *mut u8) -> i32 { unsafe { tm.dlibc_gettimeofday(tv, tz) } }
+@export("dlibc_time")
+pub extern "C" fn exp_dlibc_time(tloc: *mut i64) -> i64 { unsafe { tm.dlibc_time(tloc) } }
+@export("dlibc_clock")
+pub extern "C" fn exp_dlibc_clock() -> i64 { unsafe { tm.dlibc_clock() } }
+@no_alloc
+@export("dlibc_difftime")
+pub extern "C" fn exp_dlibc_difftime(time1: i64, time0: i64) -> f64 { tm.dlibc_difftime(time1, time0) }
+@export("dlibc_timespec_get")
+pub extern "C" fn exp_dlibc_timespec_get(ts: *mut ty.Timespec, base: i32) -> i32 { unsafe { tm.dlibc_timespec_get(ts, base) } }
+@no_alloc
+@export("dlibc_gmtime_r")
+pub extern "C" fn exp_dlibc_gmtime_r(timep: *const i64, result: *mut ty.Tm) -> *mut ty.Tm { unsafe { tm.dlibc_gmtime_r(timep, result) } }
+@no_alloc
+@export("dlibc_gmtime")
+pub extern "C" fn exp_dlibc_gmtime(timep: *const i64) -> *mut ty.Tm { unsafe { tm.dlibc_gmtime(timep) } }
+@export("dlibc_localtime_r")
+pub extern "C" fn exp_dlibc_localtime_r(timep: *const i64, result: *mut ty.Tm) -> *mut ty.Tm { unsafe { tm.dlibc_localtime_r(timep, result) } }
+@export("dlibc_localtime")
+pub extern "C" fn exp_dlibc_localtime(timep: *const i64) -> *mut ty.Tm { unsafe { tm.dlibc_localtime(timep) } }
+@no_alloc
+@export("dlibc_timegm")
+pub extern "C" fn exp_dlibc_timegm(t: *mut ty.Tm) -> i64 { unsafe { tm.dlibc_timegm(t) } }
+@export("dlibc_mktime")
+pub extern "C" fn exp_dlibc_mktime(t: *mut ty.Tm) -> i64 { unsafe { tm.dlibc_mktime(t) } }
+@export("dlibc_tzset")
+pub extern "C" fn exp_dlibc_tzset() { unsafe { tm.dlibc_tzset() } }
+@no_alloc
+@export("dlibc_asctime_r")
+pub extern "C" fn exp_dlibc_asctime_r(t: *const ty.Tm, buf: *mut u8) -> *mut u8 { unsafe { tm.dlibc_asctime_r(t, buf) } }
+@no_alloc
+@export("dlibc_asctime")
+pub extern "C" fn exp_dlibc_asctime(t: *const ty.Tm) -> *mut u8 { unsafe { tm.dlibc_asctime(t) } }
+@export("dlibc_ctime_r")
+pub extern "C" fn exp_dlibc_ctime_r(timep: *const i64, buf: *mut u8) -> *mut u8 { unsafe { tm.dlibc_ctime_r(timep, buf) } }
+@export("dlibc_ctime")
+pub extern "C" fn exp_dlibc_ctime(timep: *const i64) -> *mut u8 { unsafe { tm.dlibc_ctime(timep) } }
+@no_alloc
+@export("dlibc_strftime")
+pub extern "C" fn exp_dlibc_strftime(s: *mut u8, max: usize, format: *const u8, t: *const ty.Tm) -> usize { unsafe { tm.dlibc_strftime(s, max, format, t) } }
+@no_alloc
+@export("dlibc_strptime")
+pub extern "C" fn exp_dlibc_strptime(s: *const u8, format: *const u8, t: *mut ty.Tm) -> *mut u8 { unsafe { tm.dlibc_strptime(s, format, t) } }
+
+// ============================================================================
+// locale (2)
+// ============================================================================
+
+@no_alloc
+@export("dlibc_setlocale")
+pub extern "C" fn exp_dlibc_setlocale(category: i32, locale: *const u8) -> *mut u8 { unsafe { loc.dlibc_setlocale(category, locale) } }
+@no_alloc
+@export("dlibc_localeconv")
+pub extern "C" fn exp_dlibc_localeconv() -> *mut ty.Lconv { unsafe { loc.dlibc_localeconv() } }
+
+// ============================================================================
+// signal (10)
+// ============================================================================
+
+@export("dlibc_sigemptyset")
+pub extern "C" fn exp_dlibc_sigemptyset(set: *mut u64) -> i32 { unsafe { sig.dlibc_sigemptyset(set) } }
+@export("dlibc_sigfillset")
+pub extern "C" fn exp_dlibc_sigfillset(set: *mut u64) -> i32 { unsafe { sig.dlibc_sigfillset(set) } }
+@export("dlibc_sigaddset")
+pub extern "C" fn exp_dlibc_sigaddset(set: *mut u64, signum: i32) -> i32 { unsafe { sig.dlibc_sigaddset(set, signum) } }
+@export("dlibc_sigdelset")
+pub extern "C" fn exp_dlibc_sigdelset(set: *mut u64, signum: i32) -> i32 { unsafe { sig.dlibc_sigdelset(set, signum) } }
+@export("dlibc_sigismember")
+pub extern "C" fn exp_dlibc_sigismember(set: *const u64, signum: i32) -> i32 { unsafe { sig.dlibc_sigismember(set, signum) } }
+@export("dlibc_kill")
+pub extern "C" fn exp_dlibc_kill(pid: i32, s: i32) -> i32 { unsafe { sig.dlibc_kill(pid, s) } }
+@export("dlibc_raise")
+pub extern "C" fn exp_dlibc_raise(s: i32) -> i32 { unsafe { sig.dlibc_raise(s) } }
+@export("dlibc_signal")
+pub extern "C" fn exp_dlibc_signal(signum: i32, handler: *mut u8) -> *mut u8 { unsafe { sig.dlibc_signal(signum, handler) } }
+@export("dlibc_sigaction")
+pub extern "C" fn exp_dlibc_sigaction(signum: i32, act: *const sig.DlibcSigaction, oldact: *mut sig.DlibcSigaction) -> i32 { unsafe { sig.dlibc_sigaction(signum, act, oldact) } }
+@export("dlibc_sigprocmask")
+pub extern "C" fn exp_dlibc_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> i32 { unsafe { sig.dlibc_sigprocmask(how, set, oldset) } }
+
+// ============================================================================
+// posix (58)
+// ============================================================================
+
+@export("dlibc_read")
+pub extern "C" fn exp_dlibc_read(fd: i32, buf: *mut u8, count: usize) -> isize { unsafe { px.dlibc_read(fd, buf, count) } }
+@export("dlibc_write")
+pub extern "C" fn exp_dlibc_write(fd: i32, buf: *const u8, count: usize) -> isize { unsafe { px.dlibc_write(fd, buf, count) } }
+@export("dlibc_open3")
+pub extern "C" fn exp_dlibc_open3(path: *const u8, flags: i32, mode: u32) -> i32 { unsafe { px.dlibc_open3(path, flags, mode) } }
+@export("dlibc_creat")
+pub extern "C" fn exp_dlibc_creat(path: *const u8, mode: u32) -> i32 { unsafe { px.dlibc_creat(path, mode) } }
+@export("dlibc_close")
+pub extern "C" fn exp_dlibc_close(fd: i32) -> i32 { unsafe { px.dlibc_close(fd) } }
+@export("dlibc_lseek")
+pub extern "C" fn exp_dlibc_lseek(fd: i32, offset: i64, whence: i32) -> i64 { unsafe { px.dlibc_lseek(fd, offset, whence) } }
+@export("dlibc_unlink")
+pub extern "C" fn exp_dlibc_unlink(path: *const u8) -> i32 { unsafe { px.dlibc_unlink(path) } }
+@export("dlibc_mkdir")
+pub extern "C" fn exp_dlibc_mkdir(path: *const u8, mode: u32) -> i32 { unsafe { px.dlibc_mkdir(path, mode) } }
+@export("dlibc_rmdir")
+pub extern "C" fn exp_dlibc_rmdir(path: *const u8) -> i32 { unsafe { px.dlibc_rmdir(path) } }
+@export("dlibc_chdir")
+pub extern "C" fn exp_dlibc_chdir(path: *const u8) -> i32 { unsafe { px.dlibc_chdir(path) } }
+@export("dlibc_getcwd")
+pub extern "C" fn exp_dlibc_getcwd(buf: *mut u8, size: usize) -> *mut u8 { unsafe { px.dlibc_getcwd(buf, size) } }
+@export("dlibc_dup")
+pub extern "C" fn exp_dlibc_dup(oldfd: i32) -> i32 { unsafe { px.dlibc_dup(oldfd) } }
+@export("dlibc_dup2")
+pub extern "C" fn exp_dlibc_dup2(oldfd: i32, newfd: i32) -> i32 { unsafe { px.dlibc_dup2(oldfd, newfd) } }
+@export("dlibc_pipe")
+pub extern "C" fn exp_dlibc_pipe(fds: *mut i32) -> i32 { unsafe { px.dlibc_pipe(fds) } }
+@export("dlibc_fcntl3")
+pub extern "C" fn exp_dlibc_fcntl3(fd: i32, cmd: i32, arg: usize) -> i32 { unsafe { px.dlibc_fcntl3(fd, cmd, arg) } }
+@export("dlibc_ioctl3")
+pub extern "C" fn exp_dlibc_ioctl3(fd: i32, req: u64, arg: *mut u8) -> i32 { unsafe { px.dlibc_ioctl3(fd, req, arg) } }
+@export("dlibc_access")
+pub extern "C" fn exp_dlibc_access(path: *const u8, mode: i32) -> i32 { unsafe { px.dlibc_access(path, mode) } }
+@export("dlibc_chmod")
+pub extern "C" fn exp_dlibc_chmod(path: *const u8, mode: u32) -> i32 { unsafe { px.dlibc_chmod(path, mode) } }
+@export("dlibc_truncate")
+pub extern "C" fn exp_dlibc_truncate(path: *const u8, length: i64) -> i32 { unsafe { px.dlibc_truncate(path, length) } }
+@export("dlibc_ftruncate")
+pub extern "C" fn exp_dlibc_ftruncate(fd: i32, length: i64) -> i32 { unsafe { px.dlibc_ftruncate(fd, length) } }
+@export("dlibc_readlink")
+pub extern "C" fn exp_dlibc_readlink(path: *const u8, buf: *mut u8, bufsiz: usize) -> isize { unsafe { px.dlibc_readlink(path, buf, bufsiz) } }
+@export("dlibc_symlink")
+pub extern "C" fn exp_dlibc_symlink(target: *const u8, linkpath: *const u8) -> i32 { unsafe { px.dlibc_symlink(target, linkpath) } }
+@export("dlibc_link")
+pub extern "C" fn exp_dlibc_link(oldpath: *const u8, newpath: *const u8) -> i32 { unsafe { px.dlibc_link(oldpath, newpath) } }
+@export("dlibc_fsync")
+pub extern "C" fn exp_dlibc_fsync(fd: i32) -> i32 { unsafe { px.dlibc_fsync(fd) } }
+@export("dlibc_isatty")
+pub extern "C" fn exp_dlibc_isatty(fd: i32) -> i32 { unsafe { px.dlibc_isatty(fd) } }
+@export("dlibc_mmap")
+pub extern "C" fn exp_dlibc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 { unsafe { px.dlibc_mmap(addr, len, prot, flags, fd, offset) } }
+@export("dlibc_munmap")
+pub extern "C" fn exp_dlibc_munmap(addr: *mut u8, len: usize) -> i32 { unsafe { px.dlibc_munmap(addr, len) } }
+@export("dlibc_mprotect")
+pub extern "C" fn exp_dlibc_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 { unsafe { px.dlibc_mprotect(addr, len, prot) } }
+@export("dlibc_getpid")
+pub extern "C" fn exp_dlibc_getpid() -> i32 { unsafe { px.dlibc_getpid() } }
+@export("dlibc_getppid")
+pub extern "C" fn exp_dlibc_getppid() -> i32 { unsafe { px.dlibc_getppid() } }
+@export("dlibc_getuid")
+pub extern "C" fn exp_dlibc_getuid() -> u32 { unsafe { px.dlibc_getuid() } }
+@export("dlibc_geteuid")
+pub extern "C" fn exp_dlibc_geteuid() -> u32 { unsafe { px.dlibc_geteuid() } }
+@export("dlibc_getgid")
+pub extern "C" fn exp_dlibc_getgid() -> u32 { unsafe { px.dlibc_getgid() } }
+@export("dlibc_getegid")
+pub extern "C" fn exp_dlibc_getegid() -> u32 { unsafe { px.dlibc_getegid() } }
+@export("dlibc_umask")
+pub extern "C" fn exp_dlibc_umask(mask: u32) -> u32 { unsafe { px.dlibc_umask(mask) } }
+@export("dlibc_waitpid")
+pub extern "C" fn exp_dlibc_waitpid(pid: i32, status: *mut i32, options: i32) -> i32 { unsafe { px.dlibc_waitpid(pid, status, options) } }
+@export("dlibc_wait")
+pub extern "C" fn exp_dlibc_wait(status: *mut i32) -> i32 { unsafe { px.dlibc_wait(status) } }
+@export("dlibc_fork")
+pub extern "C" fn exp_dlibc_fork() -> i32 { unsafe { px.dlibc_fork() } }
+@export("dlibc_execve")
+pub extern "C" fn exp_dlibc_execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32 { unsafe { px.dlibc_execve(path, argv, envp) } }
+@export("dlibc_execv")
+pub extern "C" fn exp_dlibc_execv(path: *const u8, argv: *const *const u8) -> i32 { unsafe { px.dlibc_execv(path, argv) } }
+@export("dlibc_execvp")
+pub extern "C" fn exp_dlibc_execvp(file: *const u8, argv: *const *const u8) -> i32 { unsafe { px.dlibc_execvp(file, argv) } }
+@export("dlibc__exit")
+pub extern "C" fn exp_dlibc__exit(status: i32) { unsafe { px.dlibc__exit(status) } }
+@export("dlibc_sleep")
+pub extern "C" fn exp_dlibc_sleep(seconds: u32) -> u32 { unsafe { px.dlibc_sleep(seconds) } }
+@export("dlibc_usleep")
+pub extern "C" fn exp_dlibc_usleep(usec: u32) -> i32 { unsafe { px.dlibc_usleep(usec) } }
+@export("dlibc_stat")
+pub extern "C" fn exp_dlibc_stat(path: *const u8, out: *mut ty.DlibcStat) -> i32 { unsafe { px.dlibc_stat(path, out) } }
+@export("dlibc_fstat")
+pub extern "C" fn exp_dlibc_fstat(fd: i32, out: *mut ty.DlibcStat) -> i32 { unsafe { px.dlibc_fstat(fd, out) } }
+@export("dlibc_lstat")
+pub extern "C" fn exp_dlibc_lstat(path: *const u8, out: *mut ty.DlibcStat) -> i32 { unsafe { px.dlibc_lstat(path, out) } }
+@export("dlibc_poll")
+pub extern "C" fn exp_dlibc_poll(fds: *mut ty.Pollfd, nfds: usize, timeout_ms: i32) -> i32 { unsafe { px.dlibc_poll(fds, nfds, timeout_ms) } }
+@export("dlibc_getrandom")
+pub extern "C" fn exp_dlibc_getrandom(buf: *mut u8, len: usize, flags: u32) -> isize { unsafe { px.dlibc_getrandom(buf, len, flags) } }
+@export("dlibc_getentropy")
+pub extern "C" fn exp_dlibc_getentropy(buf: *mut u8, len: usize) -> i32 { unsafe { px.dlibc_getentropy(buf, len) } }
+@export("dlibc_pread")
+pub extern "C" fn exp_dlibc_pread(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize { unsafe { px.dlibc_pread(fd, buf, count, offset) } }
+@export("dlibc_pwrite")
+pub extern "C" fn exp_dlibc_pwrite(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize { unsafe { px.dlibc_pwrite(fd, buf, count, offset) } }
+@export("dlibc_opendir")
+pub extern "C" fn exp_dlibc_opendir(path: *const u8) -> *mut u8 { unsafe { px.dlibc_opendir(path) } }
+@export("dlibc_readdir")
+pub extern "C" fn exp_dlibc_readdir(dirp: *mut u8) -> *mut ty.DlibcDirent { unsafe { px.dlibc_readdir(dirp) } }
+@export("dlibc_rewinddir")
+pub extern "C" fn exp_dlibc_rewinddir(dirp: *mut u8) { unsafe { px.dlibc_rewinddir(dirp) } }
+@export("dlibc_closedir")
+pub extern "C" fn exp_dlibc_closedir(dirp: *mut u8) -> i32 { unsafe { px.dlibc_closedir(dirp) } }
+@export("dlibc_dirfd")
+pub extern "C" fn exp_dlibc_dirfd(dirp: *mut u8) -> i32 { unsafe { px.dlibc_dirfd(dirp) } }
+
+// ============================================================================
+// fnmatch, regex, glob (7)
+// ============================================================================
+
+@no_alloc
+@export("dlibc_fnmatch")
+pub extern "C" fn exp_dlibc_fnmatch(pattern: *const u8, s: *const u8, flags: i32) -> i32 { unsafe { rx.dlibc_fnmatch(pattern, s, flags) } }
+@export("dlibc_regcomp")
+pub extern "C" fn exp_dlibc_regcomp(preg: *mut rx.DlibcRegexT, pattern: *const u8, cflags: i32) -> i32 { unsafe { rx.dlibc_regcomp(preg, pattern, cflags) } }
+@export("dlibc_regexec")
+pub extern "C" fn exp_dlibc_regexec(preg: *const rx.DlibcRegexT, s: *const u8, nmatch: usize, pmatch: *mut rx.DlibcRegmatchT, eflags: i32) -> i32 { unsafe { rx.dlibc_regexec(preg, s, nmatch, pmatch, eflags) } }
+@no_alloc
+@export("dlibc_regerror")
+pub extern "C" fn exp_dlibc_regerror(errcode: i32, preg: *const rx.DlibcRegexT, errbuf: *mut u8, errbuf_size: usize) -> usize { unsafe { rx.dlibc_regerror(errcode, preg, errbuf, errbuf_size) } }
+@export("dlibc_regfree")
+pub extern "C" fn exp_dlibc_regfree(preg: *mut rx.DlibcRegexT) { unsafe { rx.dlibc_regfree(preg) } }
+@export("dlibc_glob")
+pub extern "C" fn exp_dlibc_glob(pattern: *const u8, flags: i32, errfunc: *const u8, pglob: *mut rx.DlibcGlobT) -> i32 { unsafe { rx.dlibc_glob(pattern, flags, errfunc, pglob) } }
+@export("dlibc_globfree")
+pub extern "C" fn exp_dlibc_globfree(pglob: *mut rx.DlibcGlobT) { unsafe { rx.dlibc_globfree(pglob) } }
