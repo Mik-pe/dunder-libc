@@ -63,13 +63,8 @@ static mut LARGE_CACHE_LEN: [usize; 16] = [0; 16]
 static mut LARGE_CACHE_COUNT: i32 = 0
 static mut LARGE_CACHE_BYTES: usize = 0
 
-// atomic_cas_u32 lowers to ldaxr/stlxr (acquire+release) and atomic_store_u32 to stlr (release),
-// so no extra dmb ish fences are needed around the critical section.
-unsafe fn lock_acquire() {
-    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
-    if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) == u32(0) {
-        return
-    }
+@inline(never)
+unsafe fn lock_acquire_slow(lock_p: ptr) {
     mut spins: i32 = 0
     while sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
         spins = spins.wrapping_add(1)
@@ -80,6 +75,17 @@ unsafe fn lock_acquire() {
     }
 }
 
+// atomic_cas_u32 lowers to ldaxr/stlxr (acquire+release) and atomic_store_u32 to stlr (release),
+// so no extra dmb ish fences are needed around the critical section.
+@inline(always)
+unsafe fn lock_acquire() {
+    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+    if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
+        lock_acquire_slow(lock_p)
+    }
+}
+
+@inline(always)
 unsafe fn lock_release() {
     sys.atomic_store_u32(ptr(addr_of_mut(ALLOC_LOCK).addr()), u32(0))
 }
@@ -569,34 +575,36 @@ unsafe fn free_locked(p: *mut u8) {
     }
 }
 
+@inline(never)
+unsafe fn malloc_slow(size: usize) -> *mut u8 {
+    lock_acquire()
+    out := alloc_locked(size)
+    lock_release()
+    if out.is_null() {
+        err.dlibc_set_errno(ty.ENOMEM)
+    }
+    out
+}
+
 @export("dlibc_malloc")
 pub extern "C" fn dlibc_malloc(size: usize) -> *mut u8 {
     unsafe {
         if size <= FAST_BIN_MAX_PAYLOAD {
             bi := if size <= usize(16) { 0 } else if size <= usize(128) { i32(size.wrapping_sub(usize(1)).shr(4)) } else { 8 }
-            lock_acquire()
-            fhead := FAST_BINS[bi]
-            if !fhead.is_null() {
-                FAST_BINS[bi] = fast_next_slot(fhead).read()
-                FAST_COUNTS[bi] = FAST_COUNTS[bi].wrapping_sub(1)
-                fhead.flags = u32(0)
-                lock_release()
-                return fhead.byte_add(HDR_SIZE).cast<u8>()
+            lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+            if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) == u32(0) {
+                fhead := FAST_BINS[bi]
+                if !fhead.is_null() {
+                    FAST_BINS[bi] = fast_next_slot(fhead).read()
+                    FAST_COUNTS[bi] = FAST_COUNTS[bi].wrapping_sub(1)
+                    fhead.flags = u32(0)
+                    sys.atomic_store_u32(lock_p, u32(0))
+                    return fhead.byte_add(HDR_SIZE).cast<u8>()
+                }
+                sys.atomic_store_u32(lock_p, u32(0))
             }
-            out := alloc_locked(size)
-            lock_release()
-            if out.is_null() {
-                err.dlibc_set_errno(ty.ENOMEM)
-            }
-            return out
         }
-        lock_acquire()
-        out := alloc_locked(size)
-        lock_release()
-        if out.is_null() {
-            err.dlibc_set_errno(ty.ENOMEM)
-        }
-        out
+        malloc_slow(size)
     }
 }
 
@@ -628,15 +636,42 @@ pub extern "C" fn dlibc_calloc(nmemb: usize, size: usize) -> *mut u8 {
     }
 }
 
+@inline(never)
+unsafe fn free_slow(p: *mut u8) {
+    lock_acquire()
+    free_locked(p)
+    lock_release()
+}
+
 @export("dlibc_free")
 pub extern "C" fn dlibc_free(p: *mut u8) {
     if p.is_null() {
         return
     }
     unsafe {
-        lock_acquire()
-        free_locked(p)
-        lock_release()
+        hdr := p.byte_sub(HDR_SIZE).cast<BlockHdr>()
+        if hdr.magic == BLOCK_MAGIC {
+            payload := hdr.size.wrapping_sub(HDR_SIZE)
+            if payload <= FAST_BIN_MAX_PAYLOAD {
+                bi := if payload <= usize(16) { 0 } else if payload <= usize(128) { i32(payload.wrapping_sub(usize(1)).shr(4)) } else { 8 }
+                class_sz := if bi == 8 { usize(192) } else { usize(bi.wrapping_add(1)).shl(4) }
+                if payload == class_sz {
+                    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+                    if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) == u32(0) {
+                        if hdr.flags.bit_and(FLAG_FREE.bit_or(FLAG_FAST)) == u32(0) && FAST_COUNTS[bi] < FAST_BIN_CAP {
+                            hdr.flags = FLAG_FAST
+                            fast_next_slot(hdr).write(FAST_BINS[bi])
+                            FAST_BINS[bi] = hdr
+                            FAST_COUNTS[bi] = FAST_COUNTS[bi].wrapping_add(1)
+                            sys.atomic_store_u32(lock_p, u32(0))
+                            return
+                        }
+                        sys.atomic_store_u32(lock_p, u32(0))
+                    }
+                }
+            }
+        }
+        free_slow(p)
     }
 }
 

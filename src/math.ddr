@@ -1259,17 +1259,12 @@ const LOG2_C_LO_BITS: [u64; 33] = [
 
 // Overflow/underflow-safe high-accuracy hypot with fast normal path.
 @no_alloc
-@export("dlibc_hypot")
-pub extern "C" fn dlibc_hypot(x: f64, y: f64) -> f64 {
+@inline(never)
+fn hypot_slow(x: f64, y: f64) -> f64 {
     ux := x.to_u64_bits().bit_and(F64_ABS)
     uy := y.to_u64_bits().bit_and(F64_ABS)
     ex := ux.shr(52)
     ey := uy.shr(52)
-    max_e := if ex > ey { ex } else { ey }
-    // Fast path: safe exponents guarantee zero overflow and zero meaningful underflow.
-    if max_e > 550 && max_e < 1500 {
-        return (x * x + y * y).sqrt()
-    }
     mut a := f64.from_u64_bits(ux)
     mut b := f64.from_u64_bits(uy)
     // IEEE-754: hypot(±inf, NaN) == +inf.
@@ -1319,6 +1314,19 @@ pub extern "C" fn dlibc_hypot(x: f64, y: f64) -> f64 {
         return dlibc_scalbn(res, k)
     }
     res
+}
+
+@no_alloc
+@export("dlibc_hypot")
+pub extern "C" fn dlibc_hypot(x: f64, y: f64) -> f64 {
+    ux := x.to_u64_bits().bit_and(F64_ABS)
+    uy := y.to_u64_bits().bit_and(F64_ABS)
+    m := ux.max(uy)
+    // Single unsigned range check: safe exponents (551..1499) guarantee zero overflow/underflow.
+    if m.wrapping_sub(u64(551).shl(52)) < u64(949).shl(52) {
+        return (x * x + y * y).sqrt()
+    }
+    hypot_slow(x, y)
 }
 
 @no_alloc
@@ -1669,12 +1677,8 @@ fn exp2_fast_table(x: f64) -> f64 {
 }
 
 @no_alloc
-@export("dlibc_exp")
-pub extern "C" fn dlibc_exp(x: f64) -> f64 {
-    // Fast table path covers all normal non-subnormal exponents.
-    if dlibc_fabs(x) < 708.0 {
-        return exp_fast_table(x)
-    }
+@inline(never)
+fn exp_slow(x: f64) -> f64 {
     if dlibc_isnan(x) != 0 { return x }
     if x > 709.78271289338397 { return f64_inf(false) }
     if x < -745.13321910194111 { return 0.0 }
@@ -1685,6 +1689,16 @@ pub extern "C" fn dlibc_exp(x: f64) -> f64 {
     }
     fk := f64(k)
     exp_kernel(x - fk * LN2_HI, fk * LN2_LO, k)
+}
+
+@no_alloc
+@export("dlibc_exp")
+pub extern "C" fn dlibc_exp(x: f64) -> f64 {
+    // Fast table path covers all normal non-subnormal exponents.
+    if dlibc_fabs(x) < 708.0 {
+        return exp_fast_table(x)
+    }
+    exp_slow(x)
 }
 
 @no_alloc
@@ -1842,11 +1856,22 @@ fn log_poly_estrin(r: f64) -> f64 {
 }
 
 @no_alloc
+@inline(never)
+fn log_slow(x: f64) -> f64 {
+    if dlibc_isnan(x) != 0 { return x }
+    if x == 0.0 { return f64_inf(true) }
+    if x < 0.0 { return f64_qnan() }
+    if dlibc_isinf(x) != 0 { return f64_inf(false) }
+    (_, hi, lo) := log_split(x)
+    hi + lo
+}
+
+@no_alloc
 @export("dlibc_log")
 pub extern "C" fn dlibc_log(x: f64) -> f64 {
     ui := x.to_u64_bits()
     // Fast table path for all positive normal floats (no division!).
-    if ui >= F64_IMPLICIT && ui < F64_INF {
+    if ui.wrapping_sub(F64_IMPLICIT) < F64_INF.wrapping_sub(F64_IMPLICIT) {
         k := i32(ui.shr(52)).wrapping_sub(1023)
         idx := i32(((ui.shr(46).bit_and(63)).wrapping_add(1)).shr(1))
         m := f64.from_u64_bits(ui.bit_and(F64_MANT).bit_or(0x3ff0_0000_0000_0000))
@@ -1860,12 +1885,7 @@ pub extern "C" fn dlibc_log(x: f64) -> f64 {
         lo := fk * LN2_LO + f64.from_u64_bits(LOG_LN_LO_BITS[idx]) + poly
         return hi + (r + lo)
     }
-    if dlibc_isnan(x) != 0 { return x }
-    if x == 0.0 { return f64_inf(true) }
-    if x < 0.0 { return f64_qnan() }
-    if dlibc_isinf(x) != 0 { return f64_inf(false) }
-    (_, hi, lo) := log_split(x)
-    hi + lo
+    log_slow(x)
 }
 
 @no_alloc
@@ -2046,64 +2066,36 @@ fn log_dd(mut x: f64) -> (f64, f64) {
 }
 
 @no_alloc
-@export("dlibc_pow")
-pub extern "C" fn dlibc_pow(x: f64, y: f64) -> f64 {
-    // Fast path for normal positive x and finite y (covers >99% of calls without dd_split).
+@inline(never)
+fn pow_slow(x: f64, y: f64) -> f64 {
     ux := x.to_u64_bits()
     uy := y.to_u64_bits()
     ex := ux.shr(52)
     ey := uy.shr(52).bit_and(0x7ff)
-    if ex > 0 && ex < 0x7ff && ey > 0 && ey < 0x7ff {
-        // Common small exponents before touching table or check_int.
-        if y == 1.0 { return x }
-        if y == 2.0 { return x * x }
-        if y == 3.0 { return x * x * x }
-        if y == 0.5 { return x.sqrt() }
-        if y == -0.5 { return 1.0 / x.sqrt() }
-        if y == -1.0 { return 1.0 / x }
-        if y == -2.0 { return 1.0 / (x * x) }
-        if x == 1.0 { return 1.0 }
-        // Fast table-assisted log2 + exp2 path for moderate y (<= 4 ULP, ~1e-15 rel).
-        if uy.bit_and(F64_ABS) < 0x4090_0000_0000_0000 {
-            k := i32(ex).wrapping_sub(1023)
-            idx := i32(((ux.shr(46).bit_and(63)).wrapping_add(1)).shr(1))
-            m := f64.from_u64_bits(ux.bit_and(F64_MANT).bit_or(0x3ff0_0000_0000_0000))
-            r := (m - LOG_C[idx]) * LOG_INV_C[idx]
-            lr := r + log_poly_estrin(r)
-            l_hi := f64(k) + f64.from_u64_bits(LOG2_C_HI_BITS[idx])
-            l_lo := f64.from_u64_bits(LOG2_C_LO_BITS[idx]) + lr * IVLN2_HI + r * IVLN2_LO
-            z_hi := y * l_hi
-            if dlibc_fabs(z_hi) < 32.0 {
-                // Fast branch: skip dd_split / dd_two_prod for common exponents.
-                z := z_hi + y * l_lo
-                s := (z * 32.0).round_ties_even()
-                n := i32(s)
-                nu := n.wrapping_add(65536)
-                ek := nu.shr(5).wrapping_sub(2048)
-                ej := n.bit_and(31)
-                rf := (z_hi - s * 0.03125) + y * l_lo
-                er := rf * LN2_EXACT
-                er2 := er * er
-                ep := er + er2 * (0.5 + er * 0.16666666666666666) + (er2 * er2) * (0.041666666666666664 + er * 0.0083333333333333332 + er2 * 0.0013888888888888889)
-                scale := f64.from_u64_bits(EXP2_TBL_HI[ej].bit_and(F64_MANT).bit_or(u64(ek.wrapping_add(1023)).shl(52)))
-                return scale + scale * ep
-            }
-            if dlibc_fabs(z_hi) < 1000.0 {
-                (lh, ll) := dd_two_sum(l_hi, l_lo)
-                (ph, pe) := dd_two_prod(y, lh)
-                (zh, zl) := dd_two_sum(ph, pe + y * ll)
-                s := (zh * 32.0).round_ties_even()
-                n := i32(s)
-                nu := n.wrapping_add(65536)
-                ek := nu.shr(5).wrapping_sub(2048)
-                ej := n.bit_and(31)
-                rf := (zh - s * 0.03125) + zl
-                er := rf * LN2_EXACT
-                er2 := er * er
-                ep := er + er2 * (0.5 + er * 0.16666666666666666) + (er2 * er2) * (0.041666666666666664 + er * 0.0083333333333333332 + er2 * 0.0013888888888888889)
-                scale := f64.from_u64_bits(EXP2_TBL_HI[ej].bit_and(F64_MANT).bit_or(u64(ek.wrapping_add(1023)).shl(52)))
-                return scale + scale * ep
-            }
+    if ex > 0 && ex < 0x7ff && ey > 0 && ey < 0x7ff && uy.bit_and(F64_ABS) < 0x4090_0000_0000_0000 {
+        k := i32(ex).wrapping_sub(1023)
+        idx := i32(((ux.shr(46).bit_and(63)).wrapping_add(1)).shr(1))
+        m := f64.from_u64_bits(ux.bit_and(F64_MANT).bit_or(0x3ff0_0000_0000_0000))
+        r := (m - LOG_C[idx]) * LOG_INV_C[idx]
+        lr := r + log_poly_estrin(r)
+        l_hi := f64(k) + f64.from_u64_bits(LOG2_C_HI_BITS[idx])
+        l_lo := f64.from_u64_bits(LOG2_C_LO_BITS[idx]) + lr * IVLN2_HI + r * IVLN2_LO
+        z_hi := y * l_hi
+        if dlibc_fabs(z_hi) < 1000.0 {
+            (lh, ll) := dd_two_sum(l_hi, l_lo)
+            (ph, pe) := dd_two_prod(y, lh)
+            (zh, zl) := dd_two_sum(ph, pe + y * ll)
+            s := (zh * 32.0).round_ties_even()
+            n := i32(s)
+            nu := n.wrapping_add(65536)
+            ek := nu.shr(5).wrapping_sub(2048)
+            ej := n.bit_and(31)
+            rf := (zh - s * 0.03125) + zl
+            er := rf * LN2_EXACT
+            er2 := er * er
+            ep := er + er2 * (0.5 + er * 0.16666666666666666) + (er2 * er2) * (0.041666666666666664 + er * 0.0083333333333333332 + er2 * 0.0013888888888888889)
+            scale := f64.from_u64_bits(EXP2_TBL_HI[ej].bit_and(F64_MANT).bit_or(u64(ek.wrapping_add(1023)).shl(52)))
+            return scale + scale * ep
         }
     }
     // IEEE-754 / C99 exact special cases.
@@ -2199,6 +2191,51 @@ pub extern "C" fn dlibc_pow(x: f64, y: f64) -> f64 {
 }
 
 @no_alloc
+@export("dlibc_pow")
+pub extern "C" fn dlibc_pow(x: f64, y: f64) -> f64 {
+    // Fast path for normal positive x and finite y (frameless, zero callee-saved spills).
+    ux := x.to_u64_bits()
+    uy := y.to_u64_bits()
+    ex := ux.shr(52)
+    ey := uy.shr(52).bit_and(0x7ff)
+    if ex.wrapping_sub(1) < 0x7fe && ey.wrapping_sub(1) < 0x7fe {
+        if y == 1.0 { return x }
+        if y == 2.0 { return x * x }
+        if y == 3.0 { return x * x * x }
+        if y == 0.5 { return x.sqrt() }
+        if y == -0.5 { return 1.0 / x.sqrt() }
+        if y == -1.0 { return 1.0 / x }
+        if y == -2.0 { return 1.0 / (x * x) }
+        if x == 1.0 { return 1.0 }
+        if uy.bit_and(F64_ABS) < 0x4090_0000_0000_0000 {
+            k := i32(ex).wrapping_sub(1023)
+            idx := i32(((ux.shr(46).bit_and(63)).wrapping_add(1)).shr(1))
+            m := f64.from_u64_bits(ux.bit_and(F64_MANT).bit_or(0x3ff0_0000_0000_0000))
+            r := (m - LOG_C[idx]) * LOG_INV_C[idx]
+            lr := r + log_poly_estrin(r)
+            l_hi := f64(k) + f64.from_u64_bits(LOG2_C_HI_BITS[idx])
+            l_lo := f64.from_u64_bits(LOG2_C_LO_BITS[idx]) + lr * IVLN2_HI + r * IVLN2_LO
+            z_hi := y * l_hi
+            if dlibc_fabs(z_hi) < 32.0 {
+                z := z_hi + y * l_lo
+                s := (z * 32.0).round_ties_even()
+                n := i32(s)
+                nu := n.wrapping_add(65536)
+                ek := nu.shr(5).wrapping_sub(2048)
+                ej := n.bit_and(31)
+                rf := (z_hi - s * 0.03125) + y * l_lo
+                er := rf * LN2_EXACT
+                er2 := er * er
+                ep := er + er2 * (0.5 + er * 0.16666666666666666) + (er2 * er2) * (0.041666666666666664 + er * 0.0083333333333333332 + er2 * 0.0013888888888888889)
+                scale := f64.from_u64_bits(EXP2_TBL_HI[ej].bit_and(F64_MANT).bit_or(u64(ek.wrapping_add(1023)).shl(52)))
+                return scale + scale * ep
+            }
+        }
+    }
+    pow_slow(x, y)
+}
+
+@no_alloc
 @export("dlibc_powf")
 pub extern "C" fn dlibc_powf(x: f32, y: f32) -> f32 { f32(dlibc_pow(f64(x), f64(y))) }
 
@@ -2223,6 +2260,7 @@ const COS_C5: f64 = 2.08757232129817482790e-09
 const COS_C6: f64 = -1.13596475577881948265e-11
 
 @no_alloc
+@inline(always)
 fn kernel_sin(x: f64, y: f64) -> f64 {
     z := x * x
     w := z * z
@@ -2246,6 +2284,7 @@ fn kernel_sin_fast(x: f64) -> f64 {
 }
 
 @no_alloc
+@inline(always)
 fn kernel_cos(x: f64, y: f64) -> f64 {
     z := x * x
     w := z * z
@@ -2511,13 +2550,8 @@ fn rem_pio2(x: f64) -> (i32, f64, f64) {
 }
 
 @no_alloc
-@export("dlibc_sin")
-pub extern "C" fn dlibc_sin(x: f64) -> f64 {
-    ax := dlibc_fabs(x)
-    if ax <= PIO4 {
-        if ax < 1.49e-8 { return x }
-        return kernel_sin_fast(x)
-    }
+@inline(never)
+fn sin_slow(x: f64) -> f64 {
     if dlibc_isfinite(x) == 0 { return x - x }
     (n, y0, y1) := rem_pio2(x)
     match n {
@@ -2529,8 +2563,45 @@ pub extern "C" fn dlibc_sin(x: f64) -> f64 {
 }
 
 @no_alloc
+@export("dlibc_sin")
+pub extern "C" fn dlibc_sin(x: f64) -> f64 {
+    ax := dlibc_fabs(x)
+    if ax <= PIO4 {
+        if ax < 1.49e-8 { return x }
+        return kernel_sin_fast(x)
+    }
+    if ax <= 1024.0 {
+        k := (x * INVPIO2).round_ties_even()
+        t := x - k * PIO2_1
+        w := k * PIO2_1T
+        y0 := t - w
+        ay0 := dlibc_fabs(y0)
+        if ay0 >= 0.01 && ay0 <= PIO4 {
+            y1 := (t - y0) - w
+            q := i32(k).bit_and(3)
+            r := if q.bit_and(1) == 0 { kernel_sin(y0, y1) } else { kernel_cos(y0, y1) }
+            return if q.bit_and(2) != 0 { -r } else { r }
+        }
+    }
+    sin_slow(x)
+}
+
+@no_alloc
 @export("dlibc_sinf")
 pub extern "C" fn dlibc_sinf(x: f32) -> f32 { f32(dlibc_sin(f64(x))) }
+
+@no_alloc
+@inline(never)
+fn cos_slow(x: f64) -> f64 {
+    if dlibc_isfinite(x) == 0 { return x - x }
+    (n, y0, y1) := rem_pio2(x)
+    match n {
+        0 => kernel_cos(y0, y1),
+        1 => -kernel_sin(y0, y1),
+        2 => -kernel_cos(y0, y1),
+        _ => kernel_sin(y0, y1),
+    }
+}
 
 @no_alloc
 @export("dlibc_cos")
@@ -2540,14 +2611,20 @@ pub extern "C" fn dlibc_cos(x: f64) -> f64 {
         if ax < 1.49e-8 { return 1.0 }
         return kernel_cos_fast(x)
     }
-    if dlibc_isfinite(x) == 0 { return x - x }
-    (n, y0, y1) := rem_pio2(x)
-    match n {
-        0 => kernel_cos(y0, y1),
-        1 => -kernel_sin(y0, y1),
-        2 => -kernel_cos(y0, y1),
-        _ => kernel_sin(y0, y1),
+    if ax <= 1024.0 {
+        k := (x * INVPIO2).round_ties_even()
+        t := x - k * PIO2_1
+        w := k * PIO2_1T
+        y0 := t - w
+        ay0 := dlibc_fabs(y0)
+        if ay0 >= 0.01 && ay0 <= PIO4 {
+            y1 := (t - y0) - w
+            q := i32(k).bit_and(3)
+            r := if q.bit_and(1) == 0 { kernel_cos(y0, y1) } else { kernel_sin(y0, y1) }
+            return if q.wrapping_add(1).bit_and(2) != 0 { -r } else { r }
+        }
     }
+    cos_slow(x)
 }
 
 @no_alloc
@@ -2723,6 +2800,7 @@ const ATAN_T9: f64 = -3.65315727442169155270e-02
 const ATAN_T10: f64 = 1.62858201153657823623e-02
 
 @no_alloc
+@inline(always)
 fn atan_pos_fast(ax: f64) -> f64 {
     mut id: i32 = -1
     mut tx: f64 = ax
@@ -2776,23 +2854,12 @@ pub extern "C" fn dlibc_atan(x: f64) -> f64 {
 pub extern "C" fn dlibc_atanf(x: f32) -> f32 { f32(dlibc_atan(f64(x))) }
 
 @no_alloc
-@export("dlibc_atan2")
-pub extern "C" fn dlibc_atan2(y: f64, x: f64) -> f64 {
+@inline(never)
+fn atan2_slow(y: f64, x: f64) -> f64 {
     ux := x.to_u64_bits()
     uy := y.to_u64_bits()
     ex := ux.shr(52).bit_and(0x7ff)
     ey := uy.shr(52).bit_and(0x7ff)
-    // Fast path for normal finite non-zero (y, x).
-    if ex > 0 && ex < 0x7ff && ey > 0 && ey < 0x7ff {
-        ax := f64.from_u64_bits(ux.bit_and(F64_ABS))
-        ay := f64.from_u64_bits(uy.bit_and(F64_ABS))
-        z := if ay == ax { PIO4 } else { atan_pos_fast(ay / ax) }
-        if ux.shr(63) == 0 {
-            return if uy.shr(63) != 0 { -z } else { z }
-        }
-        res := PI - z
-        return if uy.shr(63) != 0 { -res } else { res }
-    }
     if dlibc_isnan(x) != 0 || dlibc_isnan(y) != 0 { return x + y }
     if x == 1.0 { return dlibc_atan(y) }
     sx := ux.shr(63) != 0
@@ -2823,6 +2890,27 @@ pub extern "C" fn dlibc_atan2(y: f64, x: f64) -> f64 {
     }
     res := PI - z
     if sy { -res } else { res }
+}
+
+@no_alloc
+@export("dlibc_atan2")
+pub extern "C" fn dlibc_atan2(y: f64, x: f64) -> f64 {
+    ux := x.to_u64_bits()
+    uy := y.to_u64_bits()
+    ex := ux.shr(52).bit_and(0x7ff)
+    ey := uy.shr(52).bit_and(0x7ff)
+    // Fast path for normal finite non-zero (y, x) (frameless, zero callee-saved spills).
+    if ex.wrapping_sub(1) < 0x7fe && ey.wrapping_sub(1) < 0x7fe {
+        ax := f64.from_u64_bits(ux.bit_and(F64_ABS))
+        ay := f64.from_u64_bits(uy.bit_and(F64_ABS))
+        z := if ay == ax { PIO4 } else { atan_pos_fast(ay / ax) }
+        if ux.shr(63) == 0 {
+            return if uy.shr(63) != 0 { -z } else { z }
+        }
+        res := PI - z
+        return if uy.shr(63) != 0 { -res } else { res }
+    }
+    atan2_slow(y, x)
 }
 
 @no_alloc

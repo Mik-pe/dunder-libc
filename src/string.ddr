@@ -4,6 +4,7 @@ capability unsafe
 // Self-contained: zero dependency on host libc or foundation modules.
 
 import .ctype as ctype
+import std.simd as simd
 
 const WORD_SIZE: usize = 8
 const WORD_MASK: usize = 7
@@ -50,7 +51,7 @@ fn byte_to_word(b: u8) -> u64 {
 @no_alloc
 pub unsafe fn dlibc_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == usize(0) || dst.addr() == src.addr() { return dst }
-    // Tiny copies: overlapping head/tail unaligned loads/stores.
+    // Tiny copies: branchless overlapping head/tail loads before stores (overlap-safe).
     if n <= usize(16) {
         if n >= usize(8) {
             tail := n.wrapping_sub(usize(8))
@@ -77,53 +78,76 @@ pub unsafe fn dlibc_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     }
     if n <= usize(32) {
         tail16 := n.wrapping_sub(usize(16))
-        v0 := src.cast<u64>().read_unaligned()
-        v1 := src.add(usize(8)).cast<u64>().read_unaligned()
-        v2 := src.add(tail16).cast<u64>().read_unaligned()
-        v3 := src.add(tail16.wrapping_add(usize(8))).cast<u64>().read_unaligned()
-        dst.cast<u64>().write_unaligned(v0)
-        dst.add(usize(8)).cast<u64>().write_unaligned(v1)
-        dst.add(tail16).cast<u64>().write_unaligned(v2)
-        dst.add(tail16.wrapping_add(usize(8))).cast<u64>().write_unaligned(v3)
+        v0 := simd.V128::load_unaligned(src)
+        v1 := simd.V128::load_unaligned(src.add(tail16))
+        v0.store_unaligned(dst)
+        v1.store_unaligned(dst.add(tail16))
         return dst
     }
-    // Save trailing 8B before any writes so forward-overlapping memmove calls
-    // (dst < src) never corrupt the overlapping tail store.
-    tail_off := n.wrapping_sub(WORD_SIZE)
-    tail_val := src.add(tail_off).cast<u64>().read_unaligned()
-    da := dst.addr()
-    sa := src.addr()
-    mut i: usize = 0
-    if da >= sa || sa.wrapping_sub(da) >= WORD_SIZE {
-        // Safe to align destination to 8 bytes with an overlapping head store.
-        dst.cast<u64>().write_unaligned(src.cast<u64>().read_unaligned())
-        i = WORD_SIZE.wrapping_sub(da.bit_and(WORD_MASK))
+    if n <= usize(64) {
+        tail32 := n.wrapping_sub(usize(32))
+        v0 := simd.V128::load_unaligned(src)
+        v1 := simd.V128::load_unaligned(src.add(usize(16)))
+        v2 := simd.V128::load_unaligned(src.add(tail32))
+        v3 := simd.V128::load_unaligned(src.add(tail32.wrapping_add(usize(16))))
+        v0.store_unaligned(dst)
+        v1.store_unaligned(dst.add(usize(16)))
+        v2.store_unaligned(dst.add(tail32))
+        v3.store_unaligned(dst.add(tail32.wrapping_add(usize(16))))
+        return dst
     }
-    mut rem := n.wrapping_sub(i)
-    mut wd := dst.add(i)
-    mut ws := src.add(i)
-    // Unrolled 4x u64 (32 bytes/iter): read all 4 words before storing.
-    while rem >= usize(32) {
-        v0 := ws.cast<u64>().read_unaligned()
-        v1 := ws.add(usize(8)).cast<u64>().read_unaligned()
-        v2 := ws.add(usize(16)).cast<u64>().read_unaligned()
-        v3 := ws.add(usize(24)).cast<u64>().read_unaligned()
-        wd.cast<u64>().write_unaligned(v0)
-        wd.add(usize(8)).cast<u64>().write_unaligned(v1)
-        wd.add(usize(16)).cast<u64>().write_unaligned(v2)
-        wd.add(usize(24)).cast<u64>().write_unaligned(v3)
-        wd = wd.add(usize(32))
-        ws = ws.add(usize(32))
+    // Save trailing 32B before any writes so forward-overlapping memmove (dst < src) is safe.
+    tail_off := n.wrapping_sub(usize(32))
+    t0 := simd.V128::load_unaligned(src.add(tail_off))
+    t1 := simd.V128::load_unaligned(src.add(tail_off.wrapping_add(usize(16))))
+    mut rem := n
+    mut wd := dst
+    mut ws := src
+    // Unrolled 128B SIMD copy (fuses to 4x ldp/stp Q on ARM64, 8x movdqu on x86-64).
+    while rem >= usize(128) {
+        v0 := simd.V128::load_unaligned(ws)
+        v1 := simd.V128::load_unaligned(ws.add(usize(16)))
+        v2 := simd.V128::load_unaligned(ws.add(usize(32)))
+        v3 := simd.V128::load_unaligned(ws.add(usize(48)))
+        v0.store_unaligned(wd)
+        v1.store_unaligned(wd.add(usize(16)))
+        v2.store_unaligned(wd.add(usize(32)))
+        v3.store_unaligned(wd.add(usize(48)))
+        v4 := simd.V128::load_unaligned(ws.add(usize(64)))
+        v5 := simd.V128::load_unaligned(ws.add(usize(80)))
+        v6 := simd.V128::load_unaligned(ws.add(usize(96)))
+        v7 := simd.V128::load_unaligned(ws.add(usize(112)))
+        v4.store_unaligned(wd.add(usize(64)))
+        v5.store_unaligned(wd.add(usize(80)))
+        v6.store_unaligned(wd.add(usize(96)))
+        v7.store_unaligned(wd.add(usize(112)))
+        wd = wd.add(usize(128))
+        ws = ws.add(usize(128))
+        rem = rem.wrapping_sub(usize(128))
+    }
+    if rem >= usize(64) {
+        v0 := simd.V128::load_unaligned(ws)
+        v1 := simd.V128::load_unaligned(ws.add(usize(16)))
+        v2 := simd.V128::load_unaligned(ws.add(usize(32)))
+        v3 := simd.V128::load_unaligned(ws.add(usize(48)))
+        v0.store_unaligned(wd)
+        v1.store_unaligned(wd.add(usize(16)))
+        v2.store_unaligned(wd.add(usize(32)))
+        v3.store_unaligned(wd.add(usize(48)))
+        wd = wd.add(usize(64))
+        ws = ws.add(usize(64))
+        rem = rem.wrapping_sub(usize(64))
+    }
+    if rem >= usize(32) {
+        v0 := simd.V128::load_unaligned(ws)
+        v1 := simd.V128::load_unaligned(ws.add(usize(16)))
+        v0.store_unaligned(wd)
+        v1.store_unaligned(wd.add(usize(16)))
         rem = rem.wrapping_sub(usize(32))
     }
-    while rem >= WORD_SIZE {
-        wd.cast<u64>().write_unaligned(ws.cast<u64>().read_unaligned())
-        wd = wd.add(WORD_SIZE)
-        ws = ws.add(WORD_SIZE)
-        rem = rem.wrapping_sub(WORD_SIZE)
-    }
     if rem > usize(0) {
-        dst.add(tail_off).cast<u64>().write_unaligned(tail_val)
+        t0.store_unaligned(dst.add(tail_off))
+        t1.store_unaligned(dst.add(tail_off.wrapping_add(usize(16))))
     }
     dst
 }
@@ -133,56 +157,57 @@ pub unsafe fn dlibc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == usize(0) || dst.addr() == src.addr() { return dst }
     da := dst.addr()
     sa := src.addr()
-    if da < sa || da.wrapping_sub(sa) >= n {
+    if n <= usize(64) || da < sa || da.wrapping_sub(sa) >= n {
         return dlibc_memcpy(dst, src, n)
     }
-    // Overlapping copy with dst > src: load into locals before writing.
-    if n <= usize(16) {
-        if n >= usize(8) {
-            tail := n.wrapping_sub(usize(8))
-            v0 := src.cast<u64>().read_unaligned()
-            v1 := src.add(tail).cast<u64>().read_unaligned()
-            dst.cast<u64>().write_unaligned(v0)
-            dst.add(tail).cast<u64>().write_unaligned(v1)
-        } else if n >= usize(4) {
-            tail := n.wrapping_sub(usize(4))
-            v0 := src.cast<u32>().read_unaligned()
-            v1 := src.add(tail).cast<u32>().read_unaligned()
-            dst.cast<u32>().write_unaligned(v0)
-            dst.add(tail).cast<u32>().write_unaligned(v1)
-        } else if n >= usize(2) {
-            tail := n.wrapping_sub(usize(2))
-            v0 := src.cast<u16>().read_unaligned()
-            v1 := src.add(tail).cast<u16>().read_unaligned()
-            dst.cast<u16>().write_unaligned(v0)
-            dst.add(tail).cast<u16>().write_unaligned(v1)
-        } else {
-            dst.write(src.read())
-        }
-        return dst
-    }
-    // Backward unrolled 4x u64 copy: save original head 8B first so final
-    // overlapping head store is safe even for 1-byte forward shifts.
-    head := src.cast<u64>().read_unaligned()
+    // Backward unrolled 128B SIMD copy: save original leading 32B first.
+    h0 := simd.V128::load_unaligned(src)
+    h1 := simd.V128::load_unaligned(src.add(usize(16)))
     mut rem := n
-    while rem >= usize(32) {
-        rem = rem.wrapping_sub(usize(32))
-        v3 := src.add(rem.wrapping_add(usize(24))).cast<u64>().read_unaligned()
-        v2 := src.add(rem.wrapping_add(usize(16))).cast<u64>().read_unaligned()
-        v1 := src.add(rem.wrapping_add(usize(8))).cast<u64>().read_unaligned()
-        v0 := src.add(rem).cast<u64>().read_unaligned()
-        dst.add(rem.wrapping_add(usize(24))).cast<u64>().write_unaligned(v3)
-        dst.add(rem.wrapping_add(usize(16))).cast<u64>().write_unaligned(v2)
-        dst.add(rem.wrapping_add(usize(8))).cast<u64>().write_unaligned(v1)
-        dst.add(rem).cast<u64>().write_unaligned(v0)
+    while rem >= usize(128) {
+        rem = rem.wrapping_sub(usize(128))
+        ws := src.add(rem)
+        wd := dst.add(rem)
+        v4 := simd.V128::load_unaligned(ws.add(usize(64)))
+        v5 := simd.V128::load_unaligned(ws.add(usize(80)))
+        v6 := simd.V128::load_unaligned(ws.add(usize(96)))
+        v7 := simd.V128::load_unaligned(ws.add(usize(112)))
+        v4.store_unaligned(wd.add(usize(64)))
+        v5.store_unaligned(wd.add(usize(80)))
+        v6.store_unaligned(wd.add(usize(96)))
+        v7.store_unaligned(wd.add(usize(112)))
+        v0 := simd.V128::load_unaligned(ws)
+        v1 := simd.V128::load_unaligned(ws.add(usize(16)))
+        v2 := simd.V128::load_unaligned(ws.add(usize(32)))
+        v3 := simd.V128::load_unaligned(ws.add(usize(48)))
+        v0.store_unaligned(wd)
+        v1.store_unaligned(wd.add(usize(16)))
+        v2.store_unaligned(wd.add(usize(32)))
+        v3.store_unaligned(wd.add(usize(48)))
     }
-    while rem >= WORD_SIZE {
-        rem = rem.wrapping_sub(WORD_SIZE)
-        v := src.add(rem).cast<u64>().read_unaligned()
-        dst.add(rem).cast<u64>().write_unaligned(v)
+    if rem >= usize(64) {
+        rem = rem.wrapping_sub(usize(64))
+        ws := src.add(rem)
+        wd := dst.add(rem)
+        v0 := simd.V128::load_unaligned(ws)
+        v1 := simd.V128::load_unaligned(ws.add(usize(16)))
+        v2 := simd.V128::load_unaligned(ws.add(usize(32)))
+        v3 := simd.V128::load_unaligned(ws.add(usize(48)))
+        v0.store_unaligned(wd)
+        v1.store_unaligned(wd.add(usize(16)))
+        v2.store_unaligned(wd.add(usize(32)))
+        v3.store_unaligned(wd.add(usize(48)))
+    }
+    if rem >= usize(32) {
+        rem = rem.wrapping_sub(usize(32))
+        v0 := simd.V128::load_unaligned(src.add(rem))
+        v1 := simd.V128::load_unaligned(src.add(rem.wrapping_add(usize(16))))
+        v0.store_unaligned(dst.add(rem))
+        v1.store_unaligned(dst.add(rem.wrapping_add(usize(16))))
     }
     if rem > usize(0) {
-        dst.cast<u64>().write_unaligned(head)
+        h0.store_unaligned(dst)
+        h1.store_unaligned(dst.add(usize(16)))
     }
     dst
 }
@@ -191,8 +216,8 @@ pub unsafe fn dlibc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
 pub unsafe fn dlibc_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     if n == usize(0) { return dst }
     b := u8(c.bit_and(0xff))
-    word := byte_to_word(b)
     if n <= usize(16) {
+        word := byte_to_word(b)
         if n >= usize(8) {
             dst.cast<u64>().write_unaligned(word)
             dst.add(n.wrapping_sub(usize(8))).cast<u64>().write_unaligned(word)
@@ -209,26 +234,51 @@ pub unsafe fn dlibc_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
         }
         return dst
     }
-    // Align destination to 8 bytes with one overlapping unaligned head store.
-    dst.cast<u64>().write_unaligned(word)
-    i := WORD_SIZE.wrapping_sub(dst.addr().bit_and(WORD_MASK))
-    mut rem := n.wrapping_sub(i)
-    mut wd := dst.add(i).cast<u64>()
-    while rem >= usize(32) {
-        wd.write(word)
-        wd.add(usize(1)).write(word)
-        wd.add(usize(2)).write(word)
-        wd.add(usize(3)).write(word)
-        wd = wd.add(usize(4))
+    v := simd.U8x16::splat(b)
+    if n <= usize(32) {
+        v.store_unaligned(dst)
+        v.store_unaligned(dst.add(n.wrapping_sub(usize(16))))
+        return dst
+    }
+    if n <= usize(64) {
+        tail32 := n.wrapping_sub(usize(32))
+        v.store_unaligned(dst)
+        v.store_unaligned(dst.add(usize(16)))
+        v.store_unaligned(dst.add(tail32))
+        v.store_unaligned(dst.add(tail32.wrapping_add(usize(16))))
+        return dst
+    }
+    mut wd := dst
+    mut rem := n
+    while rem >= usize(128) {
+        v.store_unaligned(wd)
+        v.store_unaligned(wd.add(usize(16)))
+        v.store_unaligned(wd.add(usize(32)))
+        v.store_unaligned(wd.add(usize(48)))
+        v.store_unaligned(wd.add(usize(64)))
+        v.store_unaligned(wd.add(usize(80)))
+        v.store_unaligned(wd.add(usize(96)))
+        v.store_unaligned(wd.add(usize(112)))
+        wd = wd.add(usize(128))
+        rem = rem.wrapping_sub(usize(128))
+    }
+    if rem >= usize(64) {
+        v.store_unaligned(wd)
+        v.store_unaligned(wd.add(usize(16)))
+        v.store_unaligned(wd.add(usize(32)))
+        v.store_unaligned(wd.add(usize(48)))
+        wd = wd.add(usize(64))
+        rem = rem.wrapping_sub(usize(64))
+    }
+    if rem >= usize(32) {
+        v.store_unaligned(wd)
+        v.store_unaligned(wd.add(usize(16)))
         rem = rem.wrapping_sub(usize(32))
     }
-    while rem >= WORD_SIZE {
-        wd.write(word)
-        wd = wd.add(usize(1))
-        rem = rem.wrapping_sub(WORD_SIZE)
-    }
     if rem > usize(0) {
-        dst.add(n.wrapping_sub(WORD_SIZE)).cast<u64>().write_unaligned(word)
+        tail32 := n.wrapping_sub(usize(32))
+        v.store_unaligned(dst.add(tail32))
+        v.store_unaligned(dst.add(tail32.wrapping_add(usize(16))))
     }
     dst
 }
@@ -247,37 +297,76 @@ unsafe fn memcmp_diff8(s1: *const u8, s2: *const u8) -> i32 {
 }
 
 @no_alloc
+@inline(never)
+unsafe fn memcmp_diff16(s1: *const u8, s2: *const u8) -> i32 {
+    a := simd.U8x16::load_unaligned(s1)
+    b := simd.U8x16::load_unaligned(s2)
+    idx := usize(a.eq(b).bit_not().movemask().trailing_zeros())
+    i32(s1.add(idx).read()).wrapping_sub(i32(s2.add(idx).read()))
+}
+
+@no_alloc
+@inline(never)
+unsafe fn memcmp_diff64(s1: *const u8, s2: *const u8) -> i32 {
+    mut off: usize = 0
+    while off < usize(64) {
+        a := simd.U8x16::load_unaligned(s1.add(off))
+        b := simd.U8x16::load_unaligned(s2.add(off))
+        if a.bit_xor(b).any_nonzero() {
+            idx := usize(a.eq(b).bit_not().movemask().trailing_zeros())
+            return i32(s1.add(off.wrapping_add(idx)).read()).wrapping_sub(i32(s2.add(off.wrapping_add(idx)).read()))
+        }
+        off = off.wrapping_add(usize(16))
+    }
+    0
+}
+
+@no_alloc
 pub unsafe fn dlibc_memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     if n == usize(0) || s1.addr() == s2.addr() { return 0 }
+    mut p1 := s1
+    mut p2 := s2
+    mut rem := n
+    while rem >= usize(64) {
+        a0 := simd.U8x16::load_unaligned(p1)
+        a1 := simd.U8x16::load_unaligned(p1.add(usize(16)))
+        b0 := simd.U8x16::load_unaligned(p2)
+        b1 := simd.U8x16::load_unaligned(p2.add(usize(16)))
+        d0 := a0.bit_xor(b0).bit_or(a1.bit_xor(b1))
+        a2 := simd.U8x16::load_unaligned(p1.add(usize(32)))
+        a3 := simd.U8x16::load_unaligned(p1.add(usize(48)))
+        b2 := simd.U8x16::load_unaligned(p2.add(usize(32)))
+        b3 := simd.U8x16::load_unaligned(p2.add(usize(48)))
+        d1 := a2.bit_xor(b2).bit_or(a3.bit_xor(b3))
+        if d0.bit_or(d1).any_nonzero() {
+            return memcmp_diff64(p1, p2)
+        }
+        p1 = p1.add(usize(64))
+        p2 = p2.add(usize(64))
+        rem = rem.wrapping_sub(usize(64))
+    }
+    while rem >= usize(16) {
+        a0 := simd.U8x16::load_unaligned(p1)
+        b0 := simd.U8x16::load_unaligned(p2)
+        if a0.bit_xor(b0).any_nonzero() {
+            return memcmp_diff16(p1, p2)
+        }
+        p1 = p1.add(usize(16))
+        p2 = p2.add(usize(16))
+        rem = rem.wrapping_sub(usize(16))
+    }
+    if rem >= WORD_SIZE {
+        if p1.cast<u64>().read_unaligned() != p2.cast<u64>().read_unaligned() {
+            return memcmp_diff8(p1, p2)
+        }
+        p1 = p1.add(WORD_SIZE)
+        p2 = p2.add(WORD_SIZE)
+        rem = rem.wrapping_sub(WORD_SIZE)
+    }
     mut i: usize = 0
-    while n.wrapping_sub(i) >= usize(32) {
-        p1 := s1.add(i)
-        p2 := s2.add(i)
-        if p1.cast<u64>().read_unaligned() != p2.cast<u64>().read_unaligned() {
-            return memcmp_diff8(p1, p2)
-        }
-        if p1.add(usize(8)).cast<u64>().read_unaligned() != p2.add(usize(8)).cast<u64>().read_unaligned() {
-            return memcmp_diff8(p1.add(usize(8)), p2.add(usize(8)))
-        }
-        if p1.add(usize(16)).cast<u64>().read_unaligned() != p2.add(usize(16)).cast<u64>().read_unaligned() {
-            return memcmp_diff8(p1.add(usize(16)), p2.add(usize(16)))
-        }
-        if p1.add(usize(24)).cast<u64>().read_unaligned() != p2.add(usize(24)).cast<u64>().read_unaligned() {
-            return memcmp_diff8(p1.add(usize(24)), p2.add(usize(24)))
-        }
-        i = i.wrapping_add(usize(32))
-    }
-    while n.wrapping_sub(i) >= WORD_SIZE {
-        p1 := s1.add(i)
-        p2 := s2.add(i)
-        if p1.cast<u64>().read_unaligned() != p2.cast<u64>().read_unaligned() {
-            return memcmp_diff8(p1, p2)
-        }
-        i = i.wrapping_add(WORD_SIZE)
-    }
-    while i < n {
-        a := s1.add(i).read()
-        b := s2.add(i).read()
+    while i < rem {
+        a := p1.add(i).read()
+        b := p2.add(i).read()
         if a != b { return i32(a).wrapping_sub(i32(b)) }
         i = i.wrapping_add(usize(1))
     }
@@ -306,38 +395,37 @@ fn swar_zero_bits(w: u64) -> u64 {
 @no_alloc
 pub unsafe fn dlibc_memchr(s: *const u8, c: i32, n: usize) -> *mut u8 {
     target := u8(c.bit_and(0xff))
-    mut i: usize = 0
-    // Align pointer to 8 bytes for SWAR scanning.
-    while i < n && s.add(i).addr().bit_and(WORD_MASK) != usize(0) {
-        if s.add(i).read() == target { return s.add(i).cast_mut() }
-        i = i.wrapping_add(usize(1))
-    }
-    mask := byte_to_word(target)
-    // Unrolled 4x u64 (32 bytes/iter) SWAR scan.
-    while n.wrapping_sub(i) >= usize(32) {
-        wp := s.add(i).cast<u64>()
-        h0 := swar_zero_bits(wp.read().bit_xor(mask))
-        h1 := swar_zero_bits(wp.add(usize(1)).read().bit_xor(mask))
-        h2 := swar_zero_bits(wp.add(usize(2)).read().bit_xor(mask))
-        h3 := swar_zero_bits(wp.add(usize(3)).read().bit_xor(mask))
-        if h0.bit_or(h1).bit_or(h2).bit_or(h3) != 0 {
-            if h0 != 0 { return find_byte_in_word(s.add(i), target) }
-            if h1 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(8))), target) }
-            if h2 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(16))), target) }
-            return find_byte_in_word(s.add(i.wrapping_add(usize(24))), target)
+    mut p := s
+    mut rem := n
+    if rem >= usize(16) {
+        needle := simd.U8x16::splat(target)
+        while rem >= usize(64) {
+            m0 := simd.U8x16::load_unaligned(p).eq(needle)
+            m1 := simd.U8x16::load_unaligned(p.add(usize(16))).eq(needle)
+            m2 := simd.U8x16::load_unaligned(p.add(usize(32))).eq(needle)
+            m3 := simd.U8x16::load_unaligned(p.add(usize(48))).eq(needle)
+            if m0.bit_or(m1).bit_or(m2.bit_or(m3)).any_nonzero() {
+                if m0.any_nonzero() { return p.add(usize(m0.movemask().trailing_zeros())).cast_mut() }
+                if m1.any_nonzero() { return p.add(usize(16).wrapping_add(usize(m1.movemask().trailing_zeros()))).cast_mut() }
+                if m2.any_nonzero() { return p.add(usize(32).wrapping_add(usize(m2.movemask().trailing_zeros()))).cast_mut() }
+                return p.add(usize(48).wrapping_add(usize(m3.movemask().trailing_zeros()))).cast_mut()
+            }
+            p = p.add(usize(64))
+            rem = rem.wrapping_sub(usize(64))
         }
-        i = i.wrapping_add(usize(32))
-    }
-    while n.wrapping_sub(i) >= WORD_SIZE {
-        w := s.add(i).cast<u64>().read()
-        if swar_has_zero(w.bit_xor(mask)) {
-            return find_byte_in_word(s.add(i), target)
+        while rem >= usize(16) {
+            m := simd.U8x16::load_unaligned(p).eq(needle)
+            if m.any_nonzero() {
+                return p.add(usize(m.movemask().trailing_zeros())).cast_mut()
+            }
+            p = p.add(usize(16))
+            rem = rem.wrapping_sub(usize(16))
         }
-        i = i.wrapping_add(WORD_SIZE)
     }
-    while i < n {
-        if s.add(i).read() == target { return s.add(i).cast_mut() }
-        i = i.wrapping_add(usize(1))
+    while rem > usize(0) {
+        if p.read() == target { return p.cast_mut() }
+        p = p.add(usize(1))
+        rem = rem.wrapping_sub(usize(1))
     }
     null_mut_u8()
 }
@@ -602,6 +690,52 @@ unsafe fn bmh_or_twoway_search(haystack: *const u8, hlen: usize, needle: *const 
         }
         return null_mut_u8()
     }
+    if !ci && nlen >= usize(2) && hlen >= nlen.wrapping_add(usize(15)) {
+        // Portable SIMD two-anchor search (16B/step) with O(n+m) work-budget fallback to Two-Way.
+        first := needle.read()
+        mut anchor_idx := nlen.wrapping_sub(usize(1))
+        while anchor_idx > usize(1) && needle.add(anchor_idx).read() == first {
+            anchor_idx = anchor_idx.wrapping_sub(usize(1))
+        }
+        anchor := needle.add(anchor_idx).read()
+        vfirst := simd.U8x16::splat(first)
+        vanchor := simd.U8x16::splat(anchor)
+        limit := hlen.wrapping_sub(nlen)
+        simd_limit := limit.wrapping_sub(usize(15))
+        budget := hlen.wrapping_mul(usize(2)).wrapping_add(usize(64))
+        mut work: usize = 0
+        mut pos: usize = 0
+        while pos <= simd_limit {
+            m0 := simd.U8x16::load_unaligned(haystack.add(pos)).eq(vfirst)
+            m1 := simd.U8x16::load_unaligned(haystack.add(pos.wrapping_add(anchor_idx))).eq(vanchor)
+            m := m0.bit_and(m1)
+            if m.any_nonzero() {
+                mut mask := m.movemask()
+                while mask != u32(0) {
+                    cand := pos.wrapping_add(usize(mask.trailing_zeros()))
+                    if nlen == usize(2) || bytes_eq_at(haystack.add(cand.wrapping_add(usize(1))), needle.add(usize(1)), nlen.wrapping_sub(usize(1)), false) {
+                        return haystack.add(cand).cast_mut()
+                    }
+                    work = work.wrapping_add(nlen)
+                    if work > budget {
+                        next := cand.wrapping_add(usize(1))
+                        return twoway_search(haystack.add(next), hlen.wrapping_sub(next), needle, nlen, false)
+                    }
+                    mask = mask.bit_and(mask.wrapping_sub(u32(1)))
+                }
+            }
+            pos = pos.wrapping_add(usize(16))
+        }
+        while pos <= limit {
+            if haystack.add(pos).read() == first && haystack.add(pos.wrapping_add(anchor_idx)).read() == anchor {
+                if nlen == usize(2) || bytes_eq_at(haystack.add(pos.wrapping_add(usize(1))), needle.add(usize(1)), nlen.wrapping_sub(usize(1)), false) {
+                    return haystack.add(pos).cast_mut()
+                }
+            }
+            pos = pos.wrapping_add(usize(1))
+        }
+        return null_mut_u8()
+    }
     if nlen < usize(4) || hlen < usize(64) {
         return fast_anchor_search(haystack, hlen, needle, nlen, ci)
     }
@@ -668,35 +802,43 @@ pub unsafe fn dlibc_memmem(haystack: *const u8, hlen: usize, needle: *const u8, 
 
 @no_alloc
 pub unsafe fn dlibc_strlen(s: *const u8) -> usize {
-    mut i: usize = 0
-    while s.add(i).addr().bit_and(WORD_MASK) != usize(0) {
-        if s.add(i).read() == 0 { return i }
-        i = i.wrapping_add(usize(1))
-    }
-    while true {
-        // Only read 4 aligned words together when all 4 lie on the same 4KB page.
-        if s.add(i).addr().bit_and(PAGE_MASK) <= PAGE_SAFE_32 {
-            wp := s.add(i).cast<u64>()
-            h0 := swar_zero_bits(wp.read())
-            h1 := swar_zero_bits(wp.add(usize(1)).read())
-            h2 := swar_zero_bits(wp.add(usize(2)).read())
-            h3 := swar_zero_bits(wp.add(usize(3)).read())
-            if h0.bit_or(h1).bit_or(h2).bit_or(h3) != 0 {
-                if h0 != 0 { return find_byte_in_word(s.add(i), 0).addr().wrapping_sub(s.addr()) }
-                if h1 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(8))), 0).addr().wrapping_sub(s.addr()) }
-                if h2 != 0 { return find_byte_in_word(s.add(i.wrapping_add(usize(16))), 0).addr().wrapping_sub(s.addr()) }
-                return find_byte_in_word(s.add(i.wrapping_add(usize(24))), 0).addr().wrapping_sub(s.addr())
-            }
-            i = i.wrapping_add(usize(32))
-        } else {
-            w := s.add(i).cast<u64>().read()
-            if swar_has_zero(w) {
-                return find_byte_in_word(s.add(i), 0).addr().wrapping_sub(s.addr())
-            }
-            i = i.wrapping_add(WORD_SIZE)
+    zero := simd.U8x16::splat(u8(0))
+    s_addr := s.addr()
+    off := s_addr.bit_and(usize(15))
+    // Aligned 16B load never crosses a 4KB page boundary; mask off bytes before `s`.
+    mut p := s.sub(off)
+    m0 := simd.U8x16::load_unaligned(p).eq(zero)
+    if m0.any_nonzero() {
+        masked := m0.movemask().shr(i32(off))
+        if masked != u32(0) {
+            return usize(masked.trailing_zeros())
         }
     }
-    i
+    p = p.add(usize(16))
+    // Advance to 64-byte alignment via page-safe aligned 16B loads (catches 16B..63B strings with zero byte loop).
+    while p.addr().bit_and(usize(63)) != usize(0) {
+        m := simd.U8x16::load_unaligned(p).eq(zero)
+        if m.any_nonzero() {
+            return p.addr().wrapping_sub(s_addr).wrapping_add(usize(m.movemask().trailing_zeros()))
+        }
+        p = p.add(usize(16))
+    }
+    // 64-byte aligned loop: every 64B chunk lies completely inside one 4KB page.
+    while true {
+        m0 := simd.U8x16::load_unaligned(p).eq(zero)
+        m1 := simd.U8x16::load_unaligned(p.add(usize(16))).eq(zero)
+        m2 := simd.U8x16::load_unaligned(p.add(usize(32))).eq(zero)
+        m3 := simd.U8x16::load_unaligned(p.add(usize(48))).eq(zero)
+        if m0.bit_or(m1).bit_or(m2.bit_or(m3)).any_nonzero() {
+            base := p.addr().wrapping_sub(s_addr)
+            if m0.any_nonzero() { return base.wrapping_add(usize(m0.movemask().trailing_zeros())) }
+            if m1.any_nonzero() { return base.wrapping_add(usize(16)).wrapping_add(usize(m1.movemask().trailing_zeros())) }
+            if m2.any_nonzero() { return base.wrapping_add(usize(32)).wrapping_add(usize(m2.movemask().trailing_zeros())) }
+            return base.wrapping_add(usize(48)).wrapping_add(usize(m3.movemask().trailing_zeros()))
+        }
+        p = p.add(usize(64))
+    }
+    usize(0)
 }
 
 @no_alloc
