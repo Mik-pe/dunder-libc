@@ -64,7 +64,7 @@ static mut LARGE_CACHE_COUNT: i32 = 0
 static mut LARGE_CACHE_BYTES: usize = 0
 
 @inline(never)
-unsafe fn lock_acquire_slow(lock_p: ptr) {
+unsafe fn lock_acquire_slow(lock_p: *mut u32) {
     mut spins: i32 = 0
     while sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
         spins = spins.wrapping_add(1)
@@ -79,7 +79,7 @@ unsafe fn lock_acquire_slow(lock_p: ptr) {
 // so no extra dmb ish fences are needed around the critical section.
 @inline(always)
 unsafe fn lock_acquire() {
-    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+    lock_p := addr_of_mut(ALLOC_LOCK)
     if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
         lock_acquire_slow(lock_p)
     }
@@ -87,7 +87,7 @@ unsafe fn lock_acquire() {
 
 @inline(always)
 unsafe fn lock_release() {
-    sys.atomic_store_u32(ptr(addr_of_mut(ALLOC_LOCK).addr()), u32(0))
+    sys.atomic_store_u32(addr_of_mut(ALLOC_LOCK), u32(0))
 }
 
 @no_alloc
@@ -149,7 +149,7 @@ unsafe fn raw_mem_copy(dst: *mut u8, src: *const u8, n: usize) {
     if n == usize(0) || dst.addr() == src.addr() {
         return
     }
-    sys.memory_copy(ptr(dst.addr()), ptr(src.addr()), n)
+    sys.memory_copy(dst, src, n)
 }
 
 @no_alloc
@@ -591,7 +591,7 @@ pub extern "C" fn dlibc_malloc(size: usize) -> *mut u8 {
     unsafe {
         if size <= FAST_BIN_MAX_PAYLOAD {
             bi := if size <= usize(16) { 0 } else if size <= usize(128) { i32(size.wrapping_sub(usize(1)).shr(4)) } else { 8 }
-            lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+            lock_p := addr_of_mut(ALLOC_LOCK)
             if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) == u32(0) {
                 fhead := FAST_BINS[bi]
                 if !fhead.is_null() {
@@ -656,7 +656,7 @@ pub extern "C" fn dlibc_free(p: *mut u8) {
                 bi := if payload <= usize(16) { 0 } else if payload <= usize(128) { i32(payload.wrapping_sub(usize(1)).shr(4)) } else { 8 }
                 class_sz := if bi == 8 { usize(192) } else { usize(bi.wrapping_add(1)).shl(4) }
                 if payload == class_sz {
-                    lock_p := ptr(addr_of_mut(ALLOC_LOCK).addr())
+                    lock_p := addr_of_mut(ALLOC_LOCK)
                     if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) == u32(0) {
                         if hdr.flags.bit_and(FLAG_FREE.bit_or(FLAG_FAST)) == u32(0) && FAST_COUNTS[bi] < FAST_BIN_CAP {
                             hdr.flags = FLAG_FAST

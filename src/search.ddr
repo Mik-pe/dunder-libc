@@ -57,7 +57,7 @@ unsafe fn local_memcpy(dst: *mut u8, src: *const u8, n: usize) {
     if n == usize(0) || dst.addr() == src.addr() {
         return
     }
-    sys.memory_copy(ptr(dst.addr()), ptr(src.addr()), n)
+    sys.memory_copy(dst, src, n)
 }
 
 @no_alloc

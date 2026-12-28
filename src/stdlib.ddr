@@ -51,9 +51,8 @@ static mut ENV_LEN: usize = 0
 static mut ENV_CAP: usize = 0
 
 unsafe fn spin_lock(lock_ptr: *mut u32) {
-    lp := ptr(lock_ptr.addr())
     mut spins: i32 = 0
-    while sys.atomic_cas_u32(lp, u32(0), u32(1)) != u32(0) {
+    while sys.atomic_cas_u32(lock_ptr, u32(0), u32(1)) != u32(0) {
         spins = spins.wrapping_add(1)
         if spins >= 64 {
             _ := os.os_yield()
@@ -65,7 +64,7 @@ unsafe fn spin_lock(lock_ptr: *mut u32) {
 
 unsafe fn spin_unlock(lock_ptr: *mut u32) {
     sys.atomic_fence()
-    sys.atomic_store_u32(ptr(lock_ptr.addr()), u32(0))
+    sys.atomic_store_u32(lock_ptr, u32(0))
 }
 
 // ============================================================================
@@ -88,7 +87,7 @@ unsafe fn local_memcpy(dst: *mut u8, src: *const u8, n: usize) {
     if n == usize(0) || dst.addr() == src.addr() {
         return
     }
-    sys.memory_copy(ptr(dst.addr()), ptr(src.addr()), n)
+    sys.memory_copy(dst, src, n)
 }
 
 @no_alloc
@@ -1500,7 +1499,7 @@ pub extern "C" fn dlibc_rand_r(seedp: *mut u32) -> i32 {
 @export("dlibc_srand")
 pub extern "C" fn dlibc_srand(seed: u32) {
     unsafe {
-        sp := ptr(addr_of_mut(RAND_STATE).addr())
+        sp := addr_of_mut(RAND_STATE)
         sys.atomic_store_u32(sp, seed.bit_xor(u32(1)))
     }
 }
@@ -1508,7 +1507,7 @@ pub extern "C" fn dlibc_srand(seed: u32) {
 @export("dlibc_rand")
 pub extern "C" fn dlibc_rand() -> i32 {
     unsafe {
-        sp := ptr(addr_of_mut(RAND_STATE).addr())
+        sp := addr_of_mut(RAND_STATE)
         while true {
             raw := sys.atomic_load_u32(sp)
             cur := raw.bit_xor(u32(1))

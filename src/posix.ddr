@@ -36,14 +36,14 @@ static mut DIR_TABLE: [DlibcDirStream; 64] = ffi.zeroed<[DlibcDirStream; 64]>()
 static mut DIR_LOCK: u32 = 0
 
 unsafe fn dir_lock_acquire() {
-    lp := ptr(addr_of_mut(DIR_LOCK).addr())
+    lp := addr_of_mut(DIR_LOCK)
     while sys.atomic_cas_u32(lp, u32(0), u32(1)) != u32(0) {
         _ := os.os_yield()
     }
 }
 
 unsafe fn dir_lock_release() {
-    sys.atomic_store_u32(ptr(addr_of_mut(DIR_LOCK).addr()), u32(0))
+    sys.atomic_store_u32(addr_of_mut(DIR_LOCK), u32(0))
 }
 
 @no_alloc

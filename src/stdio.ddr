@@ -163,7 +163,7 @@ unsafe fn zero_file_struct(fp: *mut ty.DlibcFile) {
 }
 
 unsafe fn pool_lock() {
-    p := ptr(addr_of_mut(POOL_LOCK).addr())
+    p := addr_of_mut(POOL_LOCK)
     mut spins: i32 = 0
     while sys.atomic_cas_u32(p, u32(0), u32(1)) != u32(0) {
         spins = spins.wrapping_add(1)
@@ -176,7 +176,7 @@ unsafe fn pool_lock() {
 
 unsafe fn pool_unlock() {
     sys.atomic_fence()
-    sys.atomic_store_u32(ptr(addr_of_mut(POOL_LOCK).addr()), u32(0))
+    sys.atomic_store_u32(addr_of_mut(POOL_LOCK), u32(0))
 }
 
 unsafe fn current_tid() -> i64 {
@@ -213,14 +213,14 @@ unsafe fn lock_file(fp: *mut ty.DlibcFile) {
     owner_p := owner_slot_for(fp)
     tid := current_tid()
     if !owner_p.is_null() {
-        if sys.atomic_load_i64(ptr(owner_p.addr())) == tid {
+        if sys.atomic_load_i64(owner_p) == tid {
             mut f := fp.read()
             f.pad = f.pad.wrapping_add(u32(1))
             fp.write(f)
             return
         }
     }
-    lock_p := ptr(addr_of_mut(fp.lock).addr())
+    lock_p := addr_of_mut(fp.lock)
     mut spins: i32 = 0
     while sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
         spins = spins.wrapping_add(1)
@@ -230,7 +230,7 @@ unsafe fn lock_file(fp: *mut ty.DlibcFile) {
         }
     }
     if !owner_p.is_null() {
-        sys.atomic_store_i64(ptr(owner_p.addr()), tid)
+        sys.atomic_store_i64(owner_p, tid)
     }
     fp.pad = u32(1)
 }
@@ -242,17 +242,17 @@ unsafe fn trylock_file(fp: *mut ty.DlibcFile) -> i32 {
     owner_p := owner_slot_for(fp)
     tid := current_tid()
     if !owner_p.is_null() {
-        if sys.atomic_load_i64(ptr(owner_p.addr())) == tid {
+        if sys.atomic_load_i64(owner_p) == tid {
             fp.pad = fp.pad.wrapping_add(u32(1))
             return 0
         }
     }
-    lock_p := ptr(addr_of_mut(fp.lock).addr())
+    lock_p := addr_of_mut(fp.lock)
     if sys.atomic_cas_u32(lock_p, u32(0), u32(1)) != u32(0) {
         return ty.EBUSY
     }
     if !owner_p.is_null() {
-        sys.atomic_store_i64(ptr(owner_p.addr()), tid)
+        sys.atomic_store_i64(owner_p, tid)
     }
     fp.pad = u32(1)
     0
@@ -269,14 +269,14 @@ unsafe fn unlock_file(fp: *mut ty.DlibcFile) {
     }
     fp.pad = u32(0)
     if !owner_p.is_null() {
-        sys.atomic_store_i64(ptr(owner_p.addr()), 0)
+        sys.atomic_store_i64(owner_p, 0)
     }
     sys.atomic_fence()
-    sys.atomic_store_u32(ptr(addr_of_mut(fp.lock).addr()), u32(0))
+    sys.atomic_store_u32(addr_of_mut(fp.lock), u32(0))
 }
 
 unsafe fn ensure_std_init() {
-    state_p := ptr(addr_of_mut(STD_INIT_STATE).addr())
+    state_p := addr_of_mut(STD_INIT_STATE)
     if sys.atomic_load_u32(state_p) == u32(2) {
         return
     }
@@ -1101,7 +1101,7 @@ unsafe fn format_tmp_path(dst: *mut u8, prefix: *const u8, plen: usize) {
         _ := os.os_clock_gettime(ty.CLOCK_REALTIME, addr_of(&mut ts))
         rnd = u64(ts.tv_nsec.cast_unsigned()).bit_xor(u64(ts.tv_sec.cast_unsigned()).shl(20))
     }
-    cnt := sys.atomic_fetch_add_u32(ptr(addr_of_mut(TMP_COUNTER).addr()), u32(1))
+    cnt := sys.atomic_fetch_add_u32(addr_of_mut(TMP_COUNTER), u32(1))
     pid := u64(os.os_getpid().cast_unsigned())
     mixed := rnd.bit_xor(pid.shl(32)).bit_xor(u64(cnt).wrapping_mul(u64(0x9e3779b97f4a7c15)))
     write_hex_u64(dst.add(plen), mixed, 12)
@@ -1367,7 +1367,7 @@ pub extern "C" fn dlibc_fclose(stream: *mut ty.DlibcFile) -> i32 {
 pub extern "C" fn dlibc_flush_all() -> i32 {
     unsafe {
         mut rc: i32 = 0
-        if sys.atomic_load_u32(ptr(addr_of_mut(STD_INIT_STATE).addr())) == u32(2) {
+        if sys.atomic_load_u32(addr_of_mut(STD_INIT_STATE)) == u32(2) {
             mut i: i32 = 0
             while i < 3 {
                 fp := std_file_ptr(i)
